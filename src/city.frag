@@ -60,8 +60,31 @@ uint pcg(uint v) {
     return (w >> 22u) ^ w;
 }
 
+uint gSeed;
+int gSample;
+int gSamples;
+float rnd() {
+    gSeed = pcg(gSeed);
+    return float(gSeed & 0xffffffu) / 16777216.0;
+}
+
+// cosine weighted direction round n, for soft light and ao
+// the angle is spread across the pixel's samples so 16 of them cover the circle evenly
+vec3 cosDir(vec3 n) {
+    float r1 = (float(gSample) + rnd()) / float(max(gSamples, 1)), r2 = rnd();
+    float ph = 6.2831853 * r1, r = sqrt(r2);
+    vec3 t = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 b = cross(n, t);
+    return normalize(t * cos(ph) * r + b * sin(ph) * r + n * sqrt(1.0 - r2));
+}
+
 float hash2(ivec2 c, uint salt) {
     return float(pcg(uint(c.x) * 1973u ^ uint(c.y) * 9277u ^ salt * 26699u) & 0xffffffu) / 16777216.0;
+}
+
+// tall ones get a podium and a tower set back 3 m, so the skyline isnt just boxes
+float podium(ivec2 c, float bh) {
+    return bh > 36.0 ? 14.5 + 6.0 * hash2(c, 5u) : 0.0;
 }
 
 bool building(ivec2 c, out float h) {
@@ -320,7 +343,11 @@ void testCell(ivec2 c, vec3 ro, vec3 rd, float enter, float leave, inout Hit h) 
     vec3 n;
     float low = min(ro.y + rd.y * enter, ro.y + rd.y * leave);
     if (building(c, bh)) {
-        if (box(ro, rd, vec3(o.x + LOT0, 0.0, o.y + LOT0), vec3(o.x + LOT1, bh, o.y + LOT1), t, n) && t < h.t) take(h, t, n, n.y > 0.5 ? ROOF : WALL, c, 0);
+        float hb = podium(c, bh);
+        if (hb > 0.0) {
+            if (box(ro, rd, vec3(o.x + LOT0, 0.0, o.y + LOT0), vec3(o.x + LOT1, hb, o.y + LOT1), t, n) && t < h.t) take(h, t, n, n.y > 0.5 ? ROOF : WALL, c, 0);
+            if (box(ro, rd, vec3(o.x + LOT0 + 3.0, hb, o.y + LOT0 + 3.0), vec3(o.x + LOT1 - 3.0, bh, o.y + LOT1 - 3.0), t, n) && t < h.t) take(h, t, n, n.y > 0.5 ? ROOF : WALL, c, 1);
+        } else if (box(ro, rd, vec3(o.x + LOT0, 0.0, o.y + LOT0), vec3(o.x + LOT1, bh, o.y + LOT1), t, n) && t < h.t) take(h, t, n, n.y > 0.5 ? ROOF : WALL, c, 0);
         if (low < 7.6) {
             for (int i = 0; i < 4; i++) {
                 vec2 lp = o + vec2(i & 1, i >> 1) * 27.4 + 6.3;
@@ -339,6 +366,10 @@ void testCell(ivec2 c, vec3 ro, vec3 rd, float enter, float leave, inout Hit h) 
             if (ball(ro, rd, crown, 3.0 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - crown), LEAF, c, 0);
             if (ball(ro, rd, k1, 2.3 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k1), LEAF, c, 0);
             if (ball(ro, rd, k2, 2.2 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k2), LEAF, c, 0);
+            vec3 k3 = crown + vec3(-0.6, 1.3, 1.4) * s;
+            vec3 k4 = crown + vec3(1.2, 0.9, -1.5) * s;
+            if (ball(ro, rd, k3, 1.9 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k3), LEAF, c, 0);
+            if (ball(ro, rd, k4, 1.8 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k4), LEAF, c, 0);
             if (cyl(ro, rd, lp, 0.32 * s, 0.0, 5.5 * s, t, n) && t < h.t) take(h, t, n, BARK, c, 0);
         }
     }
@@ -422,6 +453,12 @@ struct Surf {
     float din;
     bool rel;
     float drefl;
+    bool rhit;
+    vec3 rrgb;
+    float rirr;
+    float rsun;
+    float rsky;
+    float rfog;
 };
 
 // light hitting a moving car, 7 dirs round the normal
@@ -532,7 +569,7 @@ void glassMat(ivec2 win, inout Surf s) {
 }
 
 void shopMat(float u, float y, ivec2 c, int face, inout Surf s) {
-    vec3 signs[5] = vec3[5](vec3(0.70, 0.08, 0.06), vec3(0.05, 0.40, 0.42), vec3(0.85, 0.62, 0.08), vec3(0.90, 0.88, 0.82), vec3(0.10, 0.18, 0.55));
+    vec3 signs[5] = vec3[5](vec3(0.46, 0.13, 0.10), vec3(0.12, 0.30, 0.31), vec3(0.62, 0.48, 0.16), vec3(0.78, 0.76, 0.70), vec3(0.14, 0.19, 0.36));
     if (y < 0.45) {
         s.rgb = vec3(0.20, 0.19, 0.18);
         s.irr = 0.35;
@@ -558,7 +595,7 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
     float bh;
     building(c, bh);
     int style = int(hash2(c, 4u) * 4.0);
-    vec3 base = style == 1 ? vec3(0.50, 0.26, 0.18) : wallTone(int(hash2(c, 3u) * 6.0));
+    vec3 base = style == 1 ? vec3(0.43, 0.25, 0.19) : wallTone(int(hash2(c, 3u) * 6.0));
     vec3 side = cross(vec3(0.0, 1.0, 0.0), n);
     vec2 o = vec2(c) * CELL;
     vec3 center = vec3(o.x + 20.0, 0.0, o.y + 20.0) + n * 12.0;
@@ -566,7 +603,13 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
     float y = p.y;
     int face = n.x > 0.5 ? 0 : (n.x < -0.5 ? 1 : (n.z > 0.5 ? 2 : 3));
     float grain = fbm(vec2(u * 0.45 + float(face) * 31.0, y * 0.45) + vec2(c) * 3.7, 4);
-    s.rgb = base * (0.80 + 0.40 * grain);
+    // rain streaks down the walls
+    float streak = fbm(vec2(u * 1.7 + float(face) * 13.0, y * 0.06) + vec2(c) * 5.1, 3);
+    s.rgb = base * (0.84 + 0.26 * grain) * (0.86 + 0.2 * streak);
+    float hb = podium(c, bh);
+    bool tower = abs(dot(p - vec3(o.x + 20.0, 0.0, o.y + 20.0), n)) < 10.5;
+    float top = tower ? bh : (hb > 0.0 ? hb : bh);
+    float half = tower ? 8.3 : 11.3;
     s.uvr = 0.06;
     s.irr = 0.50;
     s.ao = mix(0.55, 1.0, smoothstep(0.0, 2.5, y));
@@ -580,11 +623,11 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
         shopMat(u, y, c, face, s);
         return;
     }
-    if (y > bh - 1.2) {
-        s.rgb = base * 0.7;
+    if (y > top - 1.2) {
+        s.rgb = base * (y > top - 0.25 ? 1.05 : 0.78);
         return;
     }
-    if (abs(u) > 11.3) return;
+    if (abs(u) > half) return;
     float fl = (y - 4.5) / 3.6;
     float fy = fract(fl);
     if (fy < 0.03) {
@@ -637,6 +680,8 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
             return;
         }
         glassMat(ivec2(int(floor((u + 12.0) / w)) + c.x * 31 + face * 7, int(floor(fl)) + c.y * 57), s);
+        // the window sits back in the wall, lintel throws a bit of shade
+        s.rgb *= mix(0.55, 1.0, smoothstep(0.0, 0.45, (y1 - fy) * 3.6));
     }
 }
 
@@ -686,23 +731,28 @@ void groundMat(vec3 p, inout Surf s) {
         }
         return;
     }
-    s.rgb = vec3(0.085, 0.08, 0.075) * (0.7 + 0.6 * n1);
+    s.rgb = vec3(0.095, 0.09, 0.085) * (0.72 + 0.5 * n1) * (0.9 + 0.2 * fbm(p.xz * 0.07, 3));
     s.uvr = 0.05;
     s.irr = 0.10;
     float dx = min(l.x, CELL - l.x);
     float dz = min(l.y, CELL - l.y);
     bool alongZ = dx < 5.0;
     bool alongX = dz < 5.0;
+    // tyres polish the lanes darker
+    float lane = alongZ && !alongX ? dx : (alongX && !alongZ ? dz : 9.0);
+    float track = 1.0 - 0.16 * (1.0 - smoothstep(0.0, 0.5, abs(abs(lane - 1.25) - 0.75)));
+    s.rgb *= track;
+    float wear = 0.6 * smoothstep(0.6, 0.85, fbm(p.xz * 2.1 + 17.0, 4));
     bool centre = (alongZ && !alongX && dx < 0.12 && fract(p.z / 8.0) < 0.5) || (alongX && !alongZ && dz < 0.12 && fract(p.x / 8.0) < 0.5);
     bool zebra = (alongZ && !alongX && dz > 5.6 && dz < 8.6 && dx < 4.4 && fract(p.x / 1.1) < 0.5) ||
                  (alongX && !alongZ && dx > 5.6 && dx < 8.6 && dz < 4.4 && fract(p.z / 1.1) < 0.5);
     if (centre) {
-        s.rgb = vec3(0.78, 0.66, 0.30) * (0.8 + 0.25 * n1);
-        s.irr = 0.6;
+        s.rgb = mix(vec3(0.70, 0.60, 0.30) * (0.8 + 0.25 * n1), s.rgb, wear);
+        s.irr = mix(0.6, 0.1, wear);
     }
     if (zebra) {
-        s.rgb = vec3(0.82, 0.81, 0.77) * (0.8 + 0.25 * n1);
-        s.irr = 0.6;
+        s.rgb = mix(vec3(0.74, 0.73, 0.69) * (0.8 + 0.25 * n1), s.rgb, wear);
+        s.irr = mix(0.6, 0.1, wear);
     }
 }
 
@@ -828,6 +878,36 @@ void towerMat(vec3 p, vec3 n, int mat, int id, inout Surf s) {
     }
 }
 
+void materialOf(Hit h, vec3 p, inout Surf s) {
+    vec3 n = h.n;
+    if (h.mat == GROUND) groundMat(p, s);
+    else if (h.mat == WALL) wallMat(p, n, h.cell, h.t, s);
+    else if (h.mat == ROOF) {
+        s.rgb = vec3(0.30, 0.29, 0.27) * (0.75 + 0.45 * fbm(p.xz * 0.5, 3));
+        s.irr = 0.30;
+    } else if (h.mat == LEAF) {
+        float tree = hash2(h.cell, uint(floor(p.x * 0.07) + floor(p.z * 0.07) * 7.0));
+        s.rgb = mix(vec3(0.035, 0.11, 0.022), vec3(0.11, 0.20, 0.035), fbm(p.xz * 1.4 + p.y, 3)) * (0.8 + 0.4 * tree);
+        s.uvr = 0.03;
+        s.irr = 0.55;  // leaves bounce tons of infrared, this is why trees go pink
+    } else if (h.mat == BARK) {
+        s.rgb = vec3(0.16, 0.11, 0.07) * (0.7 + 0.6 * fbm(vec2(atan(n.x, n.z) * 3.0, p.y * 2.0), 3));
+        s.irr = 0.35;
+    } else if (h.mat == METAL) {
+        s.rgb = h.id == 99 ? vec3(0.03) : vec3(0.17, 0.18, 0.19);
+        s.irr = 0.3;
+        s.spec = h.id == 99 ? 0.0 : 0.05;
+    } else if (h.mat == PAINT) paintMat(p, n, h.cell, h.id, s);
+    else if (h.mat == CARGLASS) {
+        s.rgb = vec3(0.03, 0.04, 0.05);
+        s.irr = 0.05;
+        s.spec = 0.3;
+    } else if (h.mat == MOVER) {
+        moverMat(h.lp, h.cell, h.id, s);
+        s.mv = h.mv;
+    } else towerMat(p, n, h.mat, h.id, s);
+}
+
 Surf shade(vec3 ro, vec3 rd) {
     Surf s;
     s.sky = true;
@@ -852,6 +932,12 @@ Surf shade(vec3 ro, vec3 rd) {
     s.din = 1.0;
     s.rel = false;
     s.drefl = 1.0;
+    s.rhit = false;
+    s.rrgb = vec3(0.0);
+    s.rirr = 0.0;
+    s.rsun = 0.0;
+    s.rsky = 0.0;
+    s.rfog = 0.0;
     Hit h = trace(ro, rd, 6000.0, uTime);
     if (h.mat == SKY) {
         clouds(ro, rd, s.cloud, s.cloudLit);
@@ -860,33 +946,24 @@ Surf shade(vec3 ro, vec3 rd) {
     s.sky = false;
     vec3 p = ro + rd * h.t;
     vec3 n = h.n;
-    if (h.mat == GROUND) groundMat(p, s);
-    else if (h.mat == WALL) wallMat(p, n, h.cell, h.t, s);
-    else if (h.mat == ROOF) {
-        s.rgb = vec3(0.27, 0.26, 0.25) * (0.8 + 0.4 * fbm(p.xz * 0.5, 3));
-        s.irr = 0.30;
-    } else if (h.mat == LEAF) {
-        s.rgb = mix(vec3(0.035, 0.12, 0.025), vec3(0.10, 0.22, 0.04), fbm(p.xz * 1.4 + p.y, 3));
-        s.uvr = 0.03;
-        s.irr = 0.55;  // leaves bounce tons of infrared, this is why trees go pink
-    } else if (h.mat == BARK) {
-        s.rgb = vec3(0.16, 0.11, 0.07);
-        s.irr = 0.35;
-    } else if (h.mat == METAL) {
-        s.rgb = h.id == 99 ? vec3(0.03) : vec3(0.17, 0.18, 0.19);
-        s.irr = 0.3;
-        s.spec = h.id == 99 ? 0.0 : 0.05;
-    } else if (h.mat == PAINT) paintMat(p, n, h.cell, h.id, s);
-    else if (h.mat == CARGLASS) {
-        s.rgb = vec3(0.03, 0.04, 0.05);
-        s.irr = 0.05;
-        s.spec = 0.3;
-    } else if (h.mat == MOVER) {
-        moverMat(h.lp, h.cell, h.id, s);
-        s.mv = h.mv;
-    } else towerMat(p, n, h.mat, h.id, s);
+    materialOf(h, p, s);
+    if (h.mat == LEAF) {
+        // lumpy leaves, not perfect balls
+        vec3 bump = vec3(fbm(p.xz * 1.9 + p.y, 3), fbm(p.yz * 1.9 + 3.1, 3), fbm(p.xy * 1.9 + 7.3, 3)) - 0.5;
+        n = normalize(n + bump * 1.3);
+        s.ao *= mix(0.45, 1.0, clamp(h.n.y * 0.5 + 0.6, 0.0, 1.0));
+    }
     float tp = uTime - ((fx & 8) != 0 ? h.t / uC : 0.0);
-    float lit = trace(p + n * 0.05, uSun, 900.0, tp).mat == SKY ? cloudShadow(p) : 0.0;
+    // soft shadows: the sun is a bit wide, jitter the shadow ray per sample
+    vec3 j = cosDir(uSun);
+    vec3 sd = normalize(uSun + (j - uSun * dot(j, uSun)) * 0.006);
+    float lit = trace(p + n * 0.05, sd, 900.0, tp).mat == SKY ? cloudShadow(p) : 0.0;
+    // one ao ray per sample, 16 samples average it out
+    float occ = 1.0;
+    if (h.mat != MOVER) {
+        Hit ah = trace(p + n * 0.05, cosDir(n), 9.0, tp);
+        occ = ah.mat == SKY ? 1.0 : (ah.mat == GROUND ? 0.75 : 0.35 + 0.45 * ah.t / 9.0);
+    }
     // cars get lit in their own frame
     // shadow test stays in city frame, blocked is blocked
     vec3 nl = n;
@@ -924,8 +1001,8 @@ Surf shade(vec3 ro, vec3 rd) {
     }
     float up = 0.55 + 0.45 * nl.y;
     s.sunTerm = max(dot(nl, sunDir), 0.0) * lit;
-    s.skyTerm = up * s.ao * mix(0.5, 1.0, s.canyon);
-    s.bounce = 0.22 * (1.0 - 0.5 * up) * s.ao;
+    s.skyTerm = up * s.ao * mix(0.6, 1.0, s.canyon) * occ;
+    s.bounce = 0.22 * (1.0 - 0.5 * up) * s.ao * mix(0.5, 1.0, occ);
     s.refl = reflect(rd, n);
     if (s.rel) {
         float gm = 1.0 / sqrt(1.0 - bm * bm);
@@ -934,8 +1011,28 @@ Surf shade(vec3 ro, vec3 rd) {
         s.drefl = gm * (1.0 + dot(h.mv, s.refl));
     }
     s.temp = 290.0 + 16.0 * s.sunTerm;
-    s.fog = 1.0 - exp(-h.t / 1700.0);
-    if (s.spec > 0.2) clouds(p, s.refl, s.rcloud, s.rcloudLit);
+    s.fog = 1.0 - exp(-h.t / 1100.0);
+    if (s.spec >= 0.14) {
+        // glass: more mirror at grazing angles, and it actually reflects the city
+        float cv = clamp(-dot(rd, n), 0.0, 1.0);
+        s.spec = s.spec + (0.85 - s.spec) * pow(1.0 - cv, 5.0);
+        if (!s.rel) {
+            Hit rh = trace(p + n * 0.05, s.refl, 3000.0, tp);
+            if (rh.mat != SKY) {
+                Surf r = s;
+                r.spec = 0.0;
+                vec3 rp = p + n * 0.05 + s.refl * rh.t;
+                materialOf(rh, rp, r);
+                s.rhit = true;
+                s.rrgb = r.rgb;
+                s.rirr = r.irr;
+                s.rsun = max(dot(rh.n, uSun), 0.0) * (trace(rp + rh.n * 0.05, uSun, 600.0, tp).mat == SKY ? 1.0 : 0.0);
+                s.rsky = (0.55 + 0.45 * rh.n.y) * r.ao;
+                s.rfog = 1.0 - exp(-(h.t + rh.t) / 1100.0);
+            }
+        }
+    }
+    if (s.spec > 0.2 && !s.rhit) clouds(p, s.refl, s.rcloud, s.rcloudLit);
     return s;
 }
 
@@ -1033,6 +1130,11 @@ float emitted(float um, Surf s) {
             sr = mix(sr, cloudRad(sunLr, skyUpR, s.rcloudLit), s.rcloud);
         }
         if (s.rel) sr *= pow(s.drefl, 5.0);
+        if (s.rhit) {
+            float rr2 = refl(um * 1000.0, s.rrgb, 0.05, s.rirr);
+            sr = rr2 * (sunL * (s.rsun + 0.15) + 0.6 * s.rsky * skyUp) + 0.92 * planck(um, 295.0);
+            sr = mix(sr, skyRad(um, sunB, normalize(vec3(s.refl.x, 0.03, s.refl.z))), s.rfog);
+        }
         L += s.spec * sr;
     }
     L += 0.92 * planck(um, s.temp);
@@ -1127,6 +1229,9 @@ void main() {
     vec3 lin = vec3(0.0);
     vec3 col = vec3(0.0);
     for (int i = 0; i < n; i++) {
+        gSeed = pcg(uint(gl_FragCoord.x) * 1973u ^ uint(gl_FragCoord.y) * 9277u ^ uint(i + 1) * 26699u);
+        gSample = i;
+        gSamples = n;
         vec3 c = pixel(gl_FragCoord.xy + sampleOffset(i, n));
         lin += c;
         col += aces(c * uExposure);
