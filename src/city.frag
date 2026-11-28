@@ -18,12 +18,15 @@ uniform vec3 uWhite;
 uniform vec3 uSun;
 uniform float uSplit;
 uniform int uRaw;
+uniform int uSpp;
 
 const float CELL = 40.0;
 const float LOT0 = 8.0;
 const float LOT1 = 32.0;
 const float SUNK = 2.16e-5;
 const int BANDS = 40;
+const vec3 TOWER = vec3(0.0, 0.0, 600.0);
+const float CLOUD_Y = 1400.0;
 
 const int SKY = 0;
 const int GROUND = 1;
@@ -31,6 +34,12 @@ const int WALL = 2;
 const int ROOF = 3;
 const int LEAF = 4;
 const int BARK = 5;
+const int METAL = 6;
+const int PAINT = 7;
+const int CARGLASS = 8;
+const int SHAFT = 9;
+const int POD = 10;
+const int MAST = 11;
 
 int fx;
 
@@ -52,12 +61,46 @@ bool building(ivec2 c, out float h) {
     return true;
 }
 
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    ivec2 c = ivec2(i);
+    float a = hash2(c, 91u);
+    float b = hash2(c + ivec2(1, 0), 91u);
+    float d = hash2(c + ivec2(0, 1), 91u);
+    float e = hash2(c + ivec2(1, 1), 91u);
+    return mix(mix(a, b, u.x), mix(d, e, u.x), u.y);
+}
+
+float fbm(vec2 p, int oct) {
+    float s = 0.0;
+    float a = 0.5;
+    float norm = 0.0;
+    for (int i = 0; i < oct; i++) {
+        s += a * vnoise(p);
+        norm += a;
+        p = p * 2.03 + vec2(17.1, 9.3);
+        a *= 0.5;
+    }
+    return s / norm;
+}
+
 struct Hit {
     float t;
     vec3 n;
     int mat;
     ivec2 cell;
+    int id;
 };
+
+void take(inout Hit h, float t, vec3 n, int mat, ivec2 c, int id) {
+    h.t = t;
+    h.n = n;
+    h.mat = mat;
+    h.cell = c;
+    h.id = id;
+}
 
 bool box(vec3 ro, vec3 rd, vec3 lo, vec3 hi, out float tn, out vec3 n) {
     vec3 inv = 1.0 / rd;
@@ -85,7 +128,7 @@ bool ball(vec3 ro, vec3 rd, vec3 c, float r, out float t) {
     return t > 0.0;
 }
 
-bool trunk(vec3 ro, vec3 rd, vec2 c, float r, float h, out float t, out vec3 n) {
+bool cyl(vec3 ro, vec3 rd, vec2 c, float r, float y0, float y1, out float t, out vec3 n) {
     vec2 oc = ro.xz - c;
     vec2 d = rd.xz;
     float a = dot(d, d);
@@ -98,59 +141,93 @@ bool trunk(vec3 ro, vec3 rd, vec2 c, float r, float h, out float t, out vec3 n) 
     t = (-b - sqrt(disc)) / a;
     if (t <= 0.0) return false;
     float y = ro.y + rd.y * t;
-    if (y < 0.0 || y > h) return false;
+    if (y < y0 || y > y1) return false;
     vec2 p = oc + d * t;
     n = normalize(vec3(p.x, 0.0, p.y));
     return true;
 }
 
-void testCell(ivec2 c, vec3 ro, vec3 rd, inout Hit h) {
-    vec2 o = vec2(c) * CELL;
-    float bh;
+void testCars(ivec2 c, vec2 o, vec3 ro, vec3 rd, inout Hit h) {
     float t;
     vec3 n;
-    if (building(c, bh)) {
-        if (box(ro, rd, vec3(o.x + LOT0, 0.0, o.y + LOT0), vec3(o.x + LOT1, bh, o.y + LOT1), t, n) && t < h.t) {
-            h.t = t;
-            h.n = n;
-            h.mat = n.y > 0.5 ? ROOF : WALL;
-            h.cell = c;
-        }
-        return;
-    }
-    for (int i = 0; i < 4; i++) {
-        vec2 jit = vec2(hash2(c, uint(10 + i)), hash2(c, uint(20 + i))) - 0.5;
-        vec2 lp = o + vec2(i & 1, i >> 1) * 14.0 + 13.0 + jit * 4.0;
-        float s = 0.8 + 0.5 * hash2(c, uint(30 + i));
-        vec3 crown = vec3(lp.x, 6.0 * s, lp.y);
-        if (ball(ro, rd, crown, 3.4 * s, t) && t < h.t) {
-            h.t = t;
-            h.n = normalize(ro + rd * t - crown);
-            h.mat = LEAF;
-            h.cell = c;
-        }
-        if (trunk(ro, rd, lp, 0.35 * s, 6.0 * s, t, n) && t < h.t) {
-            h.t = t;
-            h.n = n;
-            h.mat = BARK;
-            h.cell = c;
+    for (int i = 0; i < 8; i++) {
+        if (hash2(c, uint(40 + i)) < 0.55) continue;
+        bool alongZ = i < 4;
+        float edge = (i & 2) == 0 ? 3.2 : CELL - 3.2;
+        float s = (i & 1) == 0 ? 12.0 : 27.0;
+        vec3 ctr = alongZ ? vec3(o.x + edge, 0.0, o.y + s) : vec3(o.x + s, 0.0, o.y + edge);
+        vec3 hb = alongZ ? vec3(0.9, 0.0, 2.25) : vec3(2.25, 0.0, 0.9);
+        vec3 hc = alongZ ? vec3(0.82, 0.0, 1.2) : vec3(1.2, 0.0, 0.82);
+        vec3 back = alongZ ? vec3(0.0, 0.0, -0.25) : vec3(-0.25, 0.0, 0.0);
+        if (box(ro, rd, ctr + vec3(-hb.x, 0.32, -hb.z), ctr + vec3(hb.x, 1.12, hb.z), t, n) && t < h.t) take(h, t, n, PAINT, c, i);
+        if (box(ro, rd, ctr + back + vec3(-hc.x, 1.12, -hc.z), ctr + back + vec3(hc.x, 1.68, hc.z), t, n) && t < h.t) take(h, t, n, n.y > 0.5 ? PAINT : CARGLASS, c, i);
+        vec3 ax = alongZ ? vec3(0.78, 0.0, 0.0) : vec3(0.0, 0.0, 0.78);
+        vec3 ln = alongZ ? vec3(0.0, 0.0, 1.45) : vec3(1.45, 0.0, 0.0);
+        for (int w = 0; w < 4; w++) {
+            vec3 wc = ctr + vec3(0.0, 0.34, 0.0) + ax * ((w & 1) == 0 ? 1.0 : -1.0) + ln * ((w & 2) == 0 ? 1.0 : -1.0);
+            if (ball(ro, rd, wc, 0.34, t) && t < h.t) take(h, t, normalize(ro + rd * t - wc), METAL, c, 99);
         }
     }
 }
 
-Hit trace(vec3 ro, vec3 rd, float tmax) {
-    Hit h;
-    h.t = tmax;
-    h.n = vec3(0.0, 1.0, 0.0);
-    h.mat = SKY;
-    h.cell = ivec2(0);
-    if (rd.y < -1e-6) {
-        float tg = -ro.y / rd.y;
-        if (tg < h.t) {
-            h.t = tg;
-            h.mat = GROUND;
+void testCell(ivec2 c, vec3 ro, vec3 rd, float enter, float leave, inout Hit h) {
+    vec2 o = vec2(c) * CELL;
+    float bh;
+    float t;
+    vec3 n;
+    float low = min(ro.y + rd.y * enter, ro.y + rd.y * leave);
+    if (building(c, bh)) {
+        if (box(ro, rd, vec3(o.x + LOT0, 0.0, o.y + LOT0), vec3(o.x + LOT1, bh, o.y + LOT1), t, n) && t < h.t) take(h, t, n, n.y > 0.5 ? ROOF : WALL, c, 0);
+        if (low < 7.6) {
+            for (int i = 0; i < 4; i++) {
+                vec2 lp = o + vec2(i & 1, i >> 1) * 27.4 + 6.3;
+                if (cyl(ro, rd, lp, 0.11, 0.0, 7.0, t, n) && t < h.t) take(h, t, n, METAL, c, 0);
+                if (ball(ro, rd, vec3(lp.x, 7.15, lp.y), 0.3, t) && t < h.t) take(h, t, normalize(ro + rd * t - vec3(lp.x, 7.15, lp.y)), METAL, c, 1);
+            }
+        }
+    } else if (low < 12.0) {
+        for (int i = 0; i < 4; i++) {
+            vec2 jit = vec2(hash2(c, uint(10 + i)), hash2(c, uint(20 + i))) - 0.5;
+            vec2 lp = o + vec2(i & 1, i >> 1) * 14.0 + 13.0 + jit * 4.0;
+            float s = 0.8 + 0.5 * hash2(c, uint(30 + i));
+            vec3 crown = vec3(lp.x, 6.2 * s, lp.y);
+            vec3 k1 = crown + vec3(1.5, -0.7, 1.0) * s;
+            vec3 k2 = crown + vec3(-1.3, -0.9, -1.2) * s;
+            if (ball(ro, rd, crown, 3.0 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - crown), LEAF, c, 0);
+            if (ball(ro, rd, k1, 2.3 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k1), LEAF, c, 0);
+            if (ball(ro, rd, k2, 2.2 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k2), LEAF, c, 0);
+            if (cyl(ro, rd, lp, 0.32 * s, 0.0, 5.5 * s, t, n) && t < h.t) take(h, t, n, BARK, c, 0);
         }
     }
+    if (low < 1.8) testCars(c, o, ro, rd, h);
+}
+
+void testTower(vec3 ro, vec3 rd, inout Hit h) {
+    vec2 oc = ro.xz - TOWER.xz;
+    vec2 d = normalize(rd.xz + vec2(1e-7));
+    float miss = abs(oc.x * d.y - oc.y * d.x);
+    if (miss > 14.0) return;
+    float t;
+    vec3 n;
+    ivec2 c = ivec2(0);
+    if (cyl(ro, rd, TOWER.xz, 7.0, 0.0, 5.0, t, n) && t < h.t) take(h, t, n, SHAFT, c, 1);
+    if (box(ro, rd, TOWER + vec3(-7.0, 4.99, -7.0), TOWER + vec3(7.0, 5.0, 7.0), t, n) && t < h.t && length(ro.xz + rd.xz * t - TOWER.xz) < 7.0) take(h, t, n, SHAFT, c, 1);
+    if (cyl(ro, rd, TOWER.xz, 3.4, 0.0, 236.0, t, n) && t < h.t) take(h, t, n, SHAFT, c, 0);
+    if (cyl(ro, rd, TOWER.xz, 0.7, 236.0, 300.0, t, n) && t < h.t) take(h, t, n, MAST, c, 0);
+    vec3 pod = TOWER + vec3(0.0, 168.0, 0.0);
+    if (ball(ro, rd, pod, 13.0, t) && t < h.t) take(h, t, normalize(ro + rd * t - pod), POD, c, 0);
+    vec3 cap = TOWER + vec3(0.0, 212.0, 0.0);
+    if (ball(ro, rd, cap, 5.5, t) && t < h.t) take(h, t, normalize(ro + rd * t - cap), POD, c, 1);
+}
+
+Hit trace(vec3 ro, vec3 rd, float tmax) {
+    Hit h;
+    take(h, tmax, vec3(0.0, 1.0, 0.0), SKY, ivec2(0), 0);
+    if (rd.y < -1e-6) {
+        float tg = -ro.y / rd.y;
+        if (tg < h.t) take(h, tg, vec3(0.0, 1.0, 0.0), GROUND, ivec2(0), 0);
+    }
+    testTower(ro, rd, h);
     vec2 p = ro.xz / CELL;
     ivec2 c = ivec2(floor(p));
     vec2 d = rd.xz;
@@ -163,7 +240,8 @@ Hit trace(vec3 ro, vec3 rd, float tmax) {
     for (int i = 0; i < 256; i++) {
         if (enter > h.t) break;
         if (rd.y > 0.0 && ro.y + rd.y * enter > 110.0) break;
-        testCell(c, ro, rd, h);
+        float leave = min(next.x, next.y);
+        testCell(c, ro, rd, enter, min(leave, h.t), h);
         if (next.x < next.y) {
             enter = next.x;
             next.x += delta.x;
@@ -185,11 +263,39 @@ struct Surf {
     float irr;
     float sunTerm;
     float skyTerm;
+    float bounce;
     float spec;
     vec3 refl;
     float temp;
     float fog;
+    float ao;
+    float canyon;
+    float cloud;
+    float cloudLit;
+    float rcloud;
+    float rcloudLit;
 };
+
+void clouds(vec3 ro, vec3 rd, out float alpha, out float lit) {
+    alpha = 0.0;
+    lit = 1.0;
+    if (rd.y <= 0.004) return;
+    float t = (CLOUD_Y - ro.y) / rd.y;
+    vec2 p = (ro.xz + rd.xz * t) / 1300.0 + vec2(uTime * 0.0015, uTime * 0.0006);
+    float d = fbm(p, 5);
+    float cov = smoothstep(0.50, 0.74, d);
+    if (cov <= 0.0) return;
+    float toward = fbm(p + uSun.xz * 0.06, 4);
+    lit = clamp(1.05 - 2.2 * (toward - d) - 0.35 * cov, 0.4, 1.3);
+    alpha = cov * smoothstep(0.004, 0.10, rd.y);
+}
+
+float cloudShadow(vec3 p) {
+    float a;
+    float l;
+    clouds(p, uSun, a, l);
+    return 1.0 - 0.55 * a;
+}
 
 void clockFace(vec2 q, float dist, inout Surf s) {
     float te = uTime - ((fx & 8) != 0 ? dist / uC : 0.0);
@@ -198,8 +304,9 @@ void clockFace(vec2 q, float dist, inout Surf s) {
     s.rgb = vec3(0.92, 0.91, 0.86);
     s.uvr = 0.3;
     s.irr = 0.8;
+    s.spec = 0.0;
     if (r > 3.1) {
-        s.rgb = ink;
+        s.rgb = vec3(0.12, 0.11, 0.10);
         return;
     }
     float a = atan(q.x, q.y);
@@ -224,31 +331,149 @@ void clockFace(vec2 q, float dist, inout Surf s) {
     if (r < 0.22) s.rgb = ink;
 }
 
+vec3 wallTone(int k) {
+    vec3 pal[6] = vec3[6](vec3(0.66, 0.63, 0.57), vec3(0.74, 0.70, 0.62), vec3(0.82, 0.80, 0.74), vec3(0.44, 0.47, 0.50), vec3(0.72, 0.60, 0.44), vec3(0.34, 0.35, 0.37));
+    return pal[k];
+}
+
+void glassMat(ivec2 win, inout Surf s) {
+    float v = hash2(win, 77u);
+    s.uvr = 0.04;
+    if (v < 0.22) {
+        s.rgb = vec3(0.62, 0.57, 0.48) * (0.8 + v);
+        s.irr = 0.5;
+        s.spec = 0.03;
+    } else {
+        s.rgb = vec3(0.05, 0.07, 0.09) * (0.8 + 0.5 * v);
+        s.irr = 0.06;
+        s.spec = 0.14;
+    }
+}
+
+void shopMat(float u, float y, ivec2 c, int face, inout Surf s) {
+    vec3 signs[5] = vec3[5](vec3(0.70, 0.08, 0.06), vec3(0.05, 0.40, 0.42), vec3(0.85, 0.62, 0.08), vec3(0.90, 0.88, 0.82), vec3(0.10, 0.18, 0.55));
+    if (y < 0.45) {
+        s.rgb = vec3(0.20, 0.19, 0.18);
+        s.irr = 0.35;
+        return;
+    }
+    if (y > 3.35) {
+        s.rgb = signs[int(hash2(c, uint(50 + face)) * 5.0)];
+        s.irr = 0.6;
+        return;
+    }
+    float mull = abs(fract(u / 2.4 + 0.5) - 0.5) * 2.4;
+    if (mull < 0.07 || y > 3.2 || y < 0.6) {
+        s.rgb = vec3(0.12, 0.12, 0.13);
+        s.irr = 0.3;
+        return;
+    }
+    s.rgb = vec3(0.06, 0.07, 0.08);
+    s.irr = 0.06;
+    s.spec = 0.18;
+}
+
 void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
     float bh;
     building(c, bh);
-    int k = int(hash2(c, 3u) * 4.0);
-    vec3 pal[4] = vec3[4](vec3(0.62, 0.60, 0.55), vec3(0.50, 0.28, 0.20), vec3(0.78, 0.75, 0.68), vec3(0.36, 0.42, 0.50));
-    s.rgb = pal[k];
-    s.uvr = 0.06;
-    s.irr = 0.50;
+    int style = int(hash2(c, 4u) * 4.0);
+    vec3 base = style == 1 ? vec3(0.50, 0.26, 0.18) : wallTone(int(hash2(c, 3u) * 6.0));
     vec3 side = cross(vec3(0.0, 1.0, 0.0), n);
     vec2 o = vec2(c) * CELL;
-    vec3 center = vec3(o.x + 20.0, 10.0, o.y + 20.0) + n * 12.0;
-    vec2 q = vec2(dot(p - center, side), p.y - 10.0);
+    vec3 center = vec3(o.x + 20.0, 0.0, o.y + 20.0) + n * 12.0;
+    float u = dot(p - center, side);
+    float y = p.y;
+    int face = n.x > 0.5 ? 0 : (n.x < -0.5 ? 1 : (n.z > 0.5 ? 2 : 3));
+    float grain = fbm(vec2(u * 0.45 + float(face) * 31.0, y * 0.45) + vec2(c) * 3.7, 4);
+    s.rgb = base * (0.80 + 0.40 * grain);
+    s.uvr = 0.06;
+    s.irr = 0.50;
+    s.ao = mix(0.55, 1.0, smoothstep(0.0, 2.5, y));
+    s.canyon = smoothstep(0.0, 60.0, y);
+    vec2 q = vec2(u, y - 10.0);
     if (bh > 18.0 && length(q) < 3.4) {
         clockFace(q, dist, s);
         return;
     }
-    float along = dot(p, side);
-    float fy = fract(p.y / 3.6);
-    float fw = fract(along / 3.2);
-    if (p.y > 4.0 && p.y < bh - 1.5 && fy > 0.28 && fy < 0.82 && fw > 0.18 && fw < 0.82) {
-        s.rgb = vec3(0.07, 0.09, 0.12);
-        s.uvr = 0.04;
-        s.irr = 0.06;
-        s.spec = 0.12;
+    if (y < 4.5) {
+        shopMat(u, y, c, face, s);
+        return;
     }
+    if (y > bh - 1.2) {
+        s.rgb = base * 0.7;
+        return;
+    }
+    if (abs(u) > 11.3) return;
+    float fl = (y - 4.5) / 3.6;
+    float fy = fract(fl);
+    if (fy < 0.03) {
+        s.rgb *= 0.82;
+        return;
+    }
+    if (style == 2) {
+        float m = abs(fract(u / 1.6 + 0.5) - 0.5) * 1.6;
+        if (fy > 0.74) {
+            s.rgb = base * 0.85;
+            return;
+        }
+        if (m < 0.05) {
+            s.rgb = vec3(0.60, 0.62, 0.64);
+            s.irr = 0.5;
+            s.spec = 0.05;
+            return;
+        }
+        s.rgb = vec3(0.05, 0.09, 0.11);
+        s.irr = 0.05;
+        s.uvr = 0.04;
+        s.spec = 0.34;
+        return;
+    }
+    if (style == 3) {
+        float m = abs(fract(u / 2.0 + 0.5) - 0.5) * 2.0;
+        if (m < 0.24 || fy > 0.86) {
+            s.rgb = base * 1.05;
+            return;
+        }
+        glassMat(ivec2(int(floor(u / 2.0)) + c.x * 31 + face * 7, int(floor(fl)) + c.y * 57), s);
+        s.rgb *= 0.8;
+        return;
+    }
+    float w = 24.0 / (style == 1 ? 6.0 : 7.0);
+    float fw = fract((u + 12.0) / w);
+    float x0 = style == 1 ? 0.30 : 0.20;
+    float y0 = style == 1 ? 0.12 : 0.25;
+    float y1 = 0.80;
+    if (style == 1 && fy > y1 && fy < y1 + 0.07 && fw > x0 - 0.04 && fw < 1.0 - x0 + 0.04) {
+        s.rgb = vec3(0.76, 0.73, 0.66);
+        return;
+    }
+    if (fw > x0 && fw < 1.0 - x0 && fy > y0 && fy < y1) {
+        float rimU = min(fw - x0, 1.0 - x0 - fw) * w;
+        float rimV = min(fy - y0, y1 - fy) * 3.6;
+        if (min(rimU, rimV) < 0.09) {
+            s.rgb = style == 1 ? vec3(0.80, 0.78, 0.72) : vec3(0.18, 0.18, 0.19);
+            s.irr = 0.45;
+            return;
+        }
+        glassMat(ivec2(int(floor((u + 12.0) / w)) + c.x * 31 + face * 7, int(floor(fl)) + c.y * 57), s);
+    }
+}
+
+float groundAO(vec3 p) {
+    ivec2 c = ivec2(floor(p.xz / CELL));
+    float dmin = 1e9;
+    for (int j = -1; j <= 1; j++) {
+        for (int i = -1; i <= 1; i++) {
+            ivec2 q = c + ivec2(i, j);
+            float bh;
+            if (!building(q, bh)) continue;
+            vec2 lo = vec2(q) * CELL + LOT0;
+            vec2 hi = vec2(q) * CELL + LOT1;
+            vec2 d = max(max(lo - p.xz, p.xz - hi), 0.0);
+            dmin = min(dmin, length(d));
+        }
+    }
+    return mix(0.45, 1.0, smoothstep(0.0, 3.0, dmin));
 }
 
 void groundMat(vec3 p, inout Surf s) {
@@ -256,30 +481,95 @@ void groundMat(vec3 p, inout Surf s) {
     ivec2 c = ivec2(floor(p.xz / CELL));
     float bh;
     bool b = building(c, bh);
+    float n1 = fbm(p.xz * 0.6, 3);
+    s.ao = groundAO(p);
     if (l.x > 5.0 && l.x < 35.0 && l.y > 5.0 && l.y < 35.0) {
+        float edge = min(min(l.x - 5.0, 35.0 - l.x), min(l.y - 5.0, 35.0 - l.y));
+        if (edge < 0.25) {
+            s.rgb = vec3(0.60, 0.58, 0.54);
+            s.irr = 0.5;
+            return;
+        }
         if (b) {
-            float joint = max(step(0.95, fract(l.x / 2.0)), step(0.95, fract(l.y / 2.0)));
-            s.rgb = vec3(0.40, 0.38, 0.35) * (1.0 - 0.25 * joint);
+            float joint = max(step(0.94, fract(l.x / 1.5)), step(0.94, fract(l.y / 1.5)));
+            s.rgb = vec3(0.46, 0.44, 0.41) * (0.85 + 0.25 * n1) * (1.0 - 0.18 * joint);
             s.uvr = 0.08;
             s.irr = 0.45;
+        } else if (edge < 1.8) {
+            s.rgb = vec3(0.52, 0.47, 0.39) * (0.85 + 0.3 * n1);
+            s.irr = 0.45;
         } else {
-            float g = hash2(ivec2(floor(p.xz * 2.0)), 7u);
-            s.rgb = vec3(0.07, 0.20, 0.04) * (0.8 + 0.4 * g);
+            s.rgb = mix(vec3(0.045, 0.15, 0.03), vec3(0.11, 0.24, 0.05), fbm(p.xz * 0.9, 3));
             s.uvr = 0.03;
             s.irr = 0.50;
         }
         return;
     }
-    s.rgb = vec3(0.075, 0.075, 0.08);
+    s.rgb = vec3(0.085, 0.08, 0.075) * (0.7 + 0.6 * n1);
     s.uvr = 0.05;
     s.irr = 0.10;
     float dx = min(l.x, CELL - l.x);
     float dz = min(l.y, CELL - l.y);
     bool alongZ = dx < 5.0;
     bool alongX = dz < 5.0;
-    bool line = (alongZ && !alongX && dx < 0.12 && fract(p.z / 8.0) < 0.5) || (alongX && !alongZ && dz < 0.12 && fract(p.x / 8.0) < 0.5);
-    if (line) {
-        s.rgb = vec3(0.75, 0.70, 0.45);
+    bool centre = (alongZ && !alongX && dx < 0.12 && fract(p.z / 8.0) < 0.5) || (alongX && !alongZ && dz < 0.12 && fract(p.x / 8.0) < 0.5);
+    bool zebra = (alongZ && !alongX && dz > 5.6 && dz < 8.6 && dx < 4.4 && fract(p.x / 1.1) < 0.5) ||
+                 (alongX && !alongZ && dx > 5.6 && dx < 8.6 && dz < 4.4 && fract(p.z / 1.1) < 0.5);
+    if (centre) {
+        s.rgb = vec3(0.78, 0.66, 0.30) * (0.8 + 0.25 * n1);
+        s.irr = 0.6;
+    }
+    if (zebra) {
+        s.rgb = vec3(0.82, 0.81, 0.77) * (0.8 + 0.25 * n1);
+        s.irr = 0.6;
+    }
+}
+
+void paintMat(vec3 p, vec3 n, ivec2 c, int id, inout Surf s) {
+    vec3 cols[6] = vec3[6](vec3(0.72, 0.72, 0.70), vec3(0.03, 0.03, 0.035), vec3(0.45, 0.46, 0.48), vec3(0.55, 0.04, 0.03), vec3(0.06, 0.13, 0.42), vec3(0.85, 0.60, 0.04));
+    s.rgb = cols[int(hash2(c, uint(60 + id)) * 6.0)];
+    s.uvr = 0.05;
+    s.irr = 0.5;
+    s.spec = 0.12;
+    if (p.y < 0.5) {
+        s.rgb = vec3(0.06);
+        s.spec = 0.02;
+        return;
+    }
+    bool alongZ = id < 4;
+    float endAxis = alongZ ? n.z : n.x;
+    if (abs(endAxis) > 0.5 && p.y > 0.72 && p.y < 0.95) {
+        vec2 o = vec2(c) * CELL;
+        float across = alongZ ? p.x - o.x : p.z - o.y;
+        float edge = (id & 2) == 0 ? 3.2 : CELL - 3.2;
+        if (abs(abs(across - edge) - 0.6) < 0.22) {
+            bool front = ((id & 2) == 0) == (endAxis > 0.0);
+            s.rgb = front ? vec3(0.9, 0.9, 0.85) : vec3(0.62, 0.015, 0.01);
+            s.spec = 0.0;
+        }
+    }
+}
+
+void towerMat(vec3 p, vec3 n, int mat, int id, inout Surf s) {
+    if (mat == SHAFT) {
+        float band = step(0.93, fract(p.y / 18.0));
+        s.rgb = vec3(0.80, 0.79, 0.76) * (0.88 + 0.2 * fbm(vec2(atan(n.x, n.z) * 6.0, p.y * 0.3), 3)) * (1.0 - 0.15 * band);
+        s.irr = 0.5;
+        if (id == 1) s.rgb = vec3(0.45, 0.43, 0.40);
+        return;
+    }
+    if (mat == MAST) {
+        s.rgb = fract(p.y / 8.0) < 0.5 ? vec3(0.75, 0.08, 0.05) : vec3(0.88, 0.88, 0.86);
+        s.irr = 0.6;
+        return;
+    }
+    float y = p.y - (id == 0 ? 168.0 : 212.0);
+    if (abs(y) < (id == 0 ? 3.2 : 1.2)) {
+        s.rgb = vec3(0.05, 0.08, 0.10);
+        s.irr = 0.05;
+        s.spec = 0.3;
+    } else {
+        s.rgb = vec3(0.86, 0.85, 0.82);
         s.irr = 0.6;
     }
 }
@@ -293,34 +583,56 @@ Surf shade(vec3 ro, vec3 rd) {
     s.irr = 0.4;
     s.sunTerm = 0.0;
     s.skyTerm = 0.0;
+    s.bounce = 0.0;
     s.spec = 0.0;
     s.refl = vec3(0.0, 1.0, 0.0);
     s.temp = 290.0;
     s.fog = 0.0;
+    s.ao = 1.0;
+    s.canyon = 1.0;
+    s.cloud = 0.0;
+    s.cloudLit = 1.0;
+    s.rcloud = 0.0;
+    s.rcloudLit = 1.0;
     Hit h = trace(ro, rd, 6000.0);
-    if (h.mat == SKY) return s;
+    if (h.mat == SKY) {
+        clouds(ro, rd, s.cloud, s.cloudLit);
+        return s;
+    }
     s.sky = false;
     vec3 p = ro + rd * h.t;
     vec3 n = h.n;
     if (h.mat == GROUND) groundMat(p, s);
     else if (h.mat == WALL) wallMat(p, n, h.cell, h.t, s);
     else if (h.mat == ROOF) {
-        s.rgb = vec3(0.22, 0.21, 0.20);
+        s.rgb = vec3(0.27, 0.26, 0.25) * (0.8 + 0.4 * fbm(p.xz * 0.5, 3));
         s.irr = 0.30;
     } else if (h.mat == LEAF) {
-        s.rgb = vec3(0.05, 0.18, 0.035);
+        s.rgb = mix(vec3(0.035, 0.12, 0.025), vec3(0.10, 0.22, 0.04), fbm(p.xz * 1.4 + p.y, 3));
         s.uvr = 0.03;
         s.irr = 0.55;
-    } else {
+    } else if (h.mat == BARK) {
         s.rgb = vec3(0.16, 0.11, 0.07);
         s.irr = 0.35;
-    }
-    float lit = trace(p + n * 0.05, uSun, 900.0).mat == SKY ? 1.0 : 0.0;
+    } else if (h.mat == METAL) {
+        s.rgb = h.id == 99 ? vec3(0.03) : vec3(0.17, 0.18, 0.19);
+        s.irr = 0.3;
+        s.spec = h.id == 99 ? 0.0 : 0.05;
+    } else if (h.mat == PAINT) paintMat(p, n, h.cell, h.id, s);
+    else if (h.mat == CARGLASS) {
+        s.rgb = vec3(0.03, 0.04, 0.05);
+        s.irr = 0.05;
+        s.spec = 0.3;
+    } else towerMat(p, n, h.mat, h.id, s);
+    float lit = trace(p + n * 0.05, uSun, 900.0).mat == SKY ? cloudShadow(p) : 0.0;
+    float up = 0.55 + 0.45 * n.y;
     s.sunTerm = max(dot(n, uSun), 0.0) * lit;
-    s.skyTerm = 0.55 + 0.45 * n.y;
+    s.skyTerm = up * s.ao * mix(0.5, 1.0, s.canyon);
+    s.bounce = 0.22 * (1.0 - 0.5 * up) * s.ao;
     s.refl = reflect(rd, n);
     s.temp = 290.0 + 16.0 * s.sunTerm;
-    s.fog = 1.0 - exp(-h.t / 1600.0);
+    s.fog = 1.0 - exp(-h.t / 1700.0);
+    if (s.spec > 0.2) clouds(p, s.refl, s.rcloud, s.rcloudLit);
     return s;
 }
 
@@ -339,10 +651,14 @@ float skyRad(float um, float sunB, vec3 dir) {
     float up = clamp(dir.y, 0.0, 1.0);
     float ray = pow(0.45 / um, 4.0);
     float cs = dot(dir, uSun);
-    float rad = sun * (ray * mix(0.30, 0.16, up) + 0.10 * (1.0 - up) + 1.5 * pow(max(cs, 0.0), 48.0));
+    float rad = sun * (ray * mix(0.30, 0.15, sqrt(up)) + 0.12 * (1.0 - up) * (1.0 - up) + 1.5 * pow(max(cs, 0.0), 48.0));
     if (cs > 0.99996) rad += sunB * ozone(um);
     rad += 0.8 * planck(um, 255.0);
     return rad;
+}
+
+float cloudRad(float sunL, float skyUp, float lit) {
+    return sunL * 0.92 * lit + 0.35 * skyUp;
 }
 
 float refl(float l, vec3 c, float uvr, float irr) {
@@ -356,11 +672,20 @@ float refl(float l, vec3 c, float uvr, float irr) {
 
 float emitted(float um, Surf s) {
     float sunB = planck(um, 5778.0);
-    if (s.sky) return skyRad(um, sunB, s.dir);
-    float r = refl(um * 1000.0, s.rgb, s.uvr, s.irr);
     float sunL = SUNK * sunB * ozone(um);
-    float L = r * (sunL * (s.sunTerm + 0.22 * (1.0 - 0.5 * s.skyTerm)) + 0.6 * s.skyTerm * skyRad(um, sunB, vec3(0.0, 1.0, 0.0)));
-    if (s.spec > 0.0) L += s.spec * skyRad(um, sunB, s.refl.y > 0.0 ? s.refl : normalize(vec3(s.refl.x, 0.02, s.refl.z)));
+    float skyUp = skyRad(um, sunB, vec3(0.0, 1.0, 0.0));
+    if (s.sky) {
+        float sk = skyRad(um, sunB, s.dir);
+        return s.cloud > 0.0 ? mix(sk, cloudRad(sunL, skyUp, s.cloudLit), s.cloud) : sk;
+    }
+    float r = refl(um * 1000.0, s.rgb, s.uvr, s.irr);
+    float L = r * (sunL * (s.sunTerm + s.bounce) + 0.6 * s.skyTerm * skyUp);
+    if (s.spec > 0.0) {
+        vec3 rr = s.refl.y > 0.0 ? s.refl : normalize(vec3(s.refl.x, 0.02, s.refl.z));
+        float sr = skyRad(um, sunB, rr);
+        if (s.rcloud > 0.0) sr = mix(sr, cloudRad(sunL, skyUp, s.rcloudLit), s.rcloud);
+        L += s.spec * sr;
+    }
     L += 0.92 * planck(um, s.temp);
     vec3 hz = normalize(vec3(s.dir.x, 0.03, s.dir.z));
     return mix(L, skyRad(um, sunB, hz), s.fog);
@@ -382,9 +707,9 @@ vec3 aces(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
 
-void main() {
-    fx = vUv.x < uSplit ? 0 : uFx;
-    vec2 ndc = vUv * 2.0 - 1.0;
+vec3 pixel(vec2 frag) {
+    fx = frag.x < uSplit * uRes.x ? 0 : uFx;
+    vec2 ndc = frag / uRes * 2.0 - 1.0;
     float aspect = uRes.x / uRes.y;
     vec3 seen = normalize(uCamF + ndc.x * uTanHalf * aspect * uCamR + ndc.y * uTanHalf * uCamU);
 
@@ -419,13 +744,35 @@ void main() {
     if (shift && !bright) xyz *= rest.y / max(xyz.y, 1e-20);
 
     mat3 toRgb = mat3(3.2406, -0.9689, 0.0557, -1.5372, 1.8758, -0.2040, -0.4986, 0.0415, 1.0570);
-    vec3 lin = max(toRgb * xyz / uWhite, 0.0);
+    return max(toRgb * xyz / uWhite, 0.0);
+}
+
+vec2 sampleOffset(int i, int n) {
+    if (n == 1) return vec2(0.0);
+    if (n == 4) {
+        vec2 rg[4] = vec2[4](vec2(0.125, 0.375), vec2(-0.375, 0.125), vec2(0.375, -0.125), vec2(-0.125, -0.375));
+        return rg[i];
+    }
+    int side = int(sqrt(float(n)) + 0.5);
+    return (vec2(i % side, i / side) + 0.5) / float(side) - 0.5;
+}
+
+void main() {
+    int n = max(uSpp, 1);
+    vec3 lin = vec3(0.0);
+    vec3 col = vec3(0.0);
+    for (int i = 0; i < n; i++) {
+        vec3 c = pixel(gl_FragCoord.xy + sampleOffset(i, n));
+        lin += c;
+        col += aces(c * uExposure);
+    }
+    lin /= float(n);
+    col /= float(n);
     if (uRaw == 1) {
         fragColor = vec4(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0, 0.0, 1.0);
         return;
     }
-    vec3 rgb = lin * uExposure;
-    rgb = pow(aces(rgb), vec3(1.0 / 2.2));
-    if (uSplit > 0.0 && abs(vUv.x - uSplit) * uRes.x < 1.5) rgb = vec3(1.0);
+    vec3 rgb = pow(col, vec3(1.0 / 2.2));
+    if (uSplit > 0.0 && abs(gl_FragCoord.x - uSplit * uRes.x) < 1.5) rgb = vec3(1.0);
     fragColor = vec4(rgb, 1.0);
 }

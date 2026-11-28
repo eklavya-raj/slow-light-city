@@ -109,6 +109,8 @@ static bool building(int cx, int cz, float& h) {
 }
 
 static bool insideBuilding(V3 p) {
+    float tx = p.x - 0.0f, tz = p.z - 600.0f;
+    if (tx * tx + tz * tz < 7.6f * 7.6f) return true;
     int cx = (int)floorf(p.x / kCell);
     int cz = (int)floorf(p.z / kCell);
     float h;
@@ -153,7 +155,7 @@ static void whitePoint(float out[3]) {
 }
 
 struct Sim {
-    V3 pos = {0.0f, 1.7f, 20.0f};
+    V3 pos = {0.0f, 1.7f, -2.0f};
     float yaw = 0.0f;
     float pitch = 0.0f;
     V3 cel;
@@ -166,6 +168,7 @@ struct Sim {
     float fov = 70.0f;
     bool autoExp = true;
     float gain = 1.0f;
+    int spp = 4;
     V3 shotBeta;
     bool useShotBeta = false;
 };
@@ -264,6 +267,7 @@ static void draw(GLuint prog, const Sim& s, int w, int h, bool raw = false) {
     glUniform1i(glGetUniformLocation(prog, "uFx"), s.fx);
     glUniform1f(glGetUniformLocation(prog, "uExposure"), s.exposure * (s.autoExp ? s.gain : 1.0f));
     glUniform1i(glGetUniformLocation(prog, "uRaw"), raw ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "uSpp"), raw ? 1 : s.spp);
     glUniform3f(glGetUniformLocation(prog, "uWhite"), gWhite[0], gWhite[1], gWhite[2]);
     glUniform3f(glGetUniformLocation(prog, "uSun"), sun.x, sun.y, sun.z);
     glUniform1f(glGetUniformLocation(prog, "uSplit"), s.split);
@@ -449,6 +453,7 @@ static void onKey(HWND hw, WPARAM k) {
     case '0': s.fx = s.fx ? 0 : 15; break;
     case 'V': s.split = s.split > 0.0f ? 0.0f : 0.5f; break;
     case 'E': s.autoExp = !s.autoExp; break;
+    case 'Q': s.spp = s.spp == 1 ? 4 : 1; break;
     case 'R': s = Sim(); break;
     case VK_SPACE: s.cel = V3(); break;
     case VK_OEM_4: s.c /= 1.25f; break;
@@ -547,6 +552,7 @@ int main(int argc, char** argv) {
     std::string shotPath;
     int shotW = 1920, shotH = 1080;
     int bench = 0;
+    int shotSpp = 16;
     Sim& s = gSim;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -565,6 +571,7 @@ int main(int argc, char** argv) {
         else if (a == "--fov") { s.fov = num(1); i++; }
         else if (a == "--fixed") s.autoExp = false;
         else if (a == "--bench") { bench = (int)num(1); i++; }
+        else if (a == "--spp") { shotSpp = (int)num(1); i++; }
         else if (a == "--beta") {
             V3 f, r, u;
             basis(s, f, r, u);
@@ -617,6 +624,7 @@ int main(int argc, char** argv) {
         float g = targetGain(prog, s, &m, &p);
         if (s.autoExp) s.gain = g;
         printf("meter %.4f peak %.3f gain %.3f\n", m, p, s.gain);
+        s.spp = shotSpp;
         bool ok = shoot(prog, s, shotW, shotH, shotPath);
         if (bench > 0) {
             GLuint tex = 0, fbo = 0;
@@ -654,7 +662,7 @@ int main(int argc, char** argv) {
 
     printf("click to look around, WASD to move, Shift to push harder, Space to stop\n");
     printf("1 aberration  2 colour shift  3 brightness  4 light delay  0 all  V split view\n");
-    printf("[ ] light speed  - = exposure  E auto exposure  F5 reload shader  F12 screenshot  R reset  Esc release/quit\n");
+    printf("[ ] light speed  - = exposure  E auto exposure  Q smooth edges  F5 reload shader  F12 screenshot  R reset  Esc release/quit\n");
 
     CreateDirectoryA((dir + "\\shots").c_str(), nullptr);
     LARGE_INTEGER freq, last, now;
@@ -692,7 +700,10 @@ int main(int argc, char** argv) {
             gShot = false;
             char name[64];
             snprintf(name, sizeof name, "\\shots\\shot-%03d.png", shotCount++);
+            int keep = s.spp;
+            s.spp = 16;
             shoot(prog, s, 1920, 1080, dir + name);
+            s.spp = keep;
         }
         draw(prog, s, gW, gH);
         SwapBuffers(dc);
