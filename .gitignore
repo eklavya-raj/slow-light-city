@@ -1,0 +1,10 @@
+lightspeed.exe
+obj/
+shots/
+*.mp4
+__pycache__/
+assets/sketchfab/
+assets/street*/
+assets/views/
+textures/albedo.raw
+textures/normal.raw
