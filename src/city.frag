@@ -25,7 +25,7 @@ uniform int uTraffic;
 const float CELL = 40.0;
 const float LOT0 = 8.0;
 const float LOT1 = 32.0;
-const float SUNK = 2.16e-5;
+const float SUNK = 2.16e-5;  // sun radius over 1 au, squared. trust
 const int BANDS = 40;
 const vec3 TOWER = vec3(0.0, 0.0, 600.0);
 const float CLOUD_Y = 1400.0;
@@ -45,7 +45,7 @@ const int MAST = 11;
 const int MOVER = 12;
 
 // lanes  along z or x, offset, which way it drives
-// cross streets run half a gap behind so nobody crashes lol
+// cross streets run half a gap behind so nobody crashes at junctions lol
 const float GAP = 80.0;
 const int LANES = 6;
 const vec3 LANE[6] = vec3[6](vec3(1.0, -1.25, 1.0), vec3(1.0, 1.25, -1.0),
@@ -214,8 +214,8 @@ bool vehicle(vec3 o, vec3 d, bool bus, inout float best, out vec3 bn, out int pa
     return hit;
 }
 
-// moving cars  pretend the car is parked and tilt the ray
-// ray dir plus car speed over c, then squash by gamma
+// moving cars  pretend the car is parked and tilt the ray instead
+// ray dir plus car speed over c, then squash it by gamma
 void testMovers(vec3 ro, vec3 rd, float t0, inout Hit h) {
     if (uTraffic == 0) return;
     bool delay = (fx & 8) != 0;
@@ -425,7 +425,7 @@ struct Surf {
 };
 
 // light hitting a moving car, 7 dirs round the normal
-// keep these tiny, bigger arrays made everything 5 ms slower
+// keep these tiny or the gpu cries, bigger arrays cost 5 ms
 const int KS = 7;
 float gDk[KS];
 float gA[KS];
@@ -478,6 +478,7 @@ float cloudShadow(vec3 p) {
 }
 
 void clockFace(vec2 q, float dist, inout Surf s) {
+    // clock shows when its light left the wall
     float te = uTime - ((fx & 8) != 0 ? dist / uC : 0.0);
     float r = length(q);
     vec3 ink = vec3(0.03);
@@ -867,7 +868,7 @@ Surf shade(vec3 ro, vec3 rd) {
     } else if (h.mat == LEAF) {
         s.rgb = mix(vec3(0.035, 0.12, 0.025), vec3(0.10, 0.22, 0.04), fbm(p.xz * 1.4 + p.y, 3));
         s.uvr = 0.03;
-        s.irr = 0.55;
+        s.irr = 0.55;  // leaves bounce tons of infrared, this is why trees go pink
     } else if (h.mat == BARK) {
         s.rgb = vec3(0.16, 0.11, 0.07);
         s.irr = 0.35;
@@ -938,6 +939,7 @@ Surf shade(vec3 ro, vec3 rd) {
     return s;
 }
 
+// planck in micrometres, c1 and c2 from the textbook
 float planck(float um, float T) {
     float a = 14388.0 / (um * T);
     if (a > 85.0) return 0.0;
@@ -945,6 +947,7 @@ float planck(float um, float T) {
     return 1.191e8 / (u2 * u2 * um * (exp(a) - 1.0));
 }
 
+// ozone eats basically everything below 0.3 um
 float ozone(float um) {
     return smoothstep(0.285, 0.32, um);
 }
@@ -955,8 +958,8 @@ float skyRadDisc(float um, float sunB, vec3 dir, bool disc) {
     float ray = pow(0.45 / um, 4.0);
     float cs = dot(dir, uSun);
     float rad = sun * (ray * mix(0.30, 0.15, sqrt(up)) + 0.12 * (1.0 - up) * (1.0 - up) + 1.5 * pow(max(cs, 0.0), 48.0));
-    if (disc && cs > 0.99996) rad += sunB * ozone(um);
-    rad += 0.8 * planck(um, 255.0);
+    if (disc && cs > 0.99996) rad += sunB * ozone(um);  // 0.99996 is how big the sun looks
+    rad += 0.8 * planck(um, 255.0);  // cold sky glows at like 255 k
     return rad;
 }
 
@@ -1009,7 +1012,7 @@ float emitted(float um, Surf s) {
                 float q2 = 0.45 / u2;
                 q2 *= q2;
                 ns += sun2 * (q2 * q2 * gA[k] + gB[k]);
-                // cold sky glow, basically nothing below 2.5 um
+                // cold sky glow is basically nothing below 2.5 um
                 if (u2 > 2.5) ns += 0.8 * planck(u2, 255.0) * D2 * D2 * D;
             } else {
                 ng += sun2;
@@ -1042,6 +1045,7 @@ float lobe(float l, float m, float a, float b) {
     return exp(-0.5 * t * t);
 }
 
+// cie eye curves, wyman sloan shirley 2013 fit
 vec3 cmf(float l) {
     float x = 1.056 * lobe(l, 599.8, 37.9, 31.0) + 0.362 * lobe(l, 442.0, 16.0, 26.7) - 0.065 * lobe(l, 501.1, 20.4, 26.2);
     float y = 0.821 * lobe(l, 568.8, 46.9, 40.5) + 0.286 * lobe(l, 530.9, 16.3, 31.1);
@@ -1049,6 +1053,7 @@ vec3 cmf(float l) {
     return vec3(x, y, z);
 }
 
+// aces tonemap, everyone uses this one ngl
 vec3 aces(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
@@ -1065,12 +1070,14 @@ vec3 pixel(vec2 frag) {
     float co = dot(seen, nv);
     vec3 world = seen;
     if ((fx & 1) != 0 && b > 1e-5) {
+        // where the light really came from in the city
         float cw = (co - b) / (1.0 - b * co);
         vec3 perp = seen - co * nv;
         float pl = length(perp);
         vec3 ph = pl > 1e-6 ? perp / pl : vec3(0.0);
         world = nv * cw + ph * sqrt(max(1.0 - cw * cw, 0.0));
     }
+    // doppler, over 1 means bluer
     float D = b > 1e-5 ? 1.0 / (g * (1.0 - b * co)) : 1.0;
 
     Surf s = shade(uCamPos, world);
@@ -1091,6 +1098,7 @@ vec3 pixel(vec2 frag) {
     float k = shift ? Dt : 1.0;
     vec3 xyz = vec3(0.0);
     vec3 rest = vec3(0.0);
+    // 40 wavelengths, 380 to 770 nm
     for (int i = 0; i < BANDS; i++) {
         float l = 380.0 + 10.0 * float(i);
         vec3 w = cmf(l);

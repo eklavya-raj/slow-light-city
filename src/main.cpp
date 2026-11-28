@@ -67,6 +67,7 @@ typedef char GLchar;
 GL_LIST(X)
 #undef X
 
+// load gl functions by hand, no glew no problem
 static bool loadGl() {
     bool ok = true;
 #define X(ret, name, ...) \
@@ -146,6 +147,7 @@ static double planck(double um, double T) {
     return 1.191e8 / (pow(um, 5.0) * (exp(a) - 1.0));
 }
 
+// sunlight counts as white or everything looks peach
 static void whitePoint(float out[3]) {
     double X = 0, Y = 0, Z = 0;
     for (int i = 0; i < kBands; i++) {
@@ -190,6 +192,7 @@ static void basis(const Sim& s, V3& f, V3& r, V3& u) {
     u = cross(r, f);
 }
 
+// gamma from celerity so you never actually hit c
 static float gammaOf(const Sim& s) { return sqrtf(1.0f + dot(s.cel, s.cel) / (s.c * s.c)); }
 
 static V3 betaOf(const Sim& s) {
@@ -263,7 +266,7 @@ static void draw(GLuint prog, const Sim& s, int w, int h, bool raw = false) {
     V3 f, r, u;
     basis(s, f, r, u);
     V3 b = betaOf(s);
-    V3 sun = norm(v3(-0.5f, 0.78f, -0.42f));
+    V3 sun = norm(v3(-0.5f, 0.78f, -0.42f));  // sun up and to the left
     glViewport(0, 0, w, h);
     glUseProgram(prog);
     glUniform2f(glGetUniformLocation(prog, "uRes"), (float)w, (float)h);
@@ -420,7 +423,7 @@ static void hudLayout(Hud& u, const Sim& s, int w, int h, std::vector<HudText>& 
     float bl = len(b);
     float g = 1.0f / sqrtf(std::max(1.0f - bl * bl, 1e-8f));
 
-    // y is the baseline not the top
+    // y is the baseline not the top, learned that the hard way
     // speed
     card(40, 826, 300, 214);
     hudPut(t, u.label, 66 * k, 868 * k, kGrey, L"SPEED", 0, tr);
@@ -556,6 +559,7 @@ static void chunk(std::vector<uint8_t>& out, const char* type, const std::vector
     put32(out, crc(&out[at], data.size() + 4));
 }
 
+// png by hand, zero compression bc lazy
 static bool writePng(const std::string& path, int w, int h, const std::vector<uint8_t>& rgb) {
     std::vector<uint8_t> raw;
     raw.reserve((size_t)(w * 3 + 1) * h);
@@ -630,7 +634,7 @@ static bool shoot(GLuint prog, const Sim& s, int w, int h, const std::string& pa
     return true;
 }
 
-static const float kMeterKey = 0.111f;
+static const float kMeterKey = 0.111f;  // exposure targets, tuned by eye
 static const float kPeakKey = 2.5f;
 
 static float meter(GLuint prog, const Sim& s, float* peak = nullptr) {
@@ -979,7 +983,7 @@ static bool down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
 static void step(Sim& s, HWND hw, float dt) {
     if (gCaptured) {
-        s.yaw -= gMdx * 0.0022f;
+        s.yaw -= gMdx * 0.0022f;  // mouse feel, pure vibes
         s.pitch -= gMdy * 0.0022f;
         s.pitch = std::max(-1.5f, std::min(1.5f, s.pitch));
     }
@@ -1000,9 +1004,10 @@ static void step(Sim& s, HWND hw, float dt) {
         s.cel = s.cel * expf(-1.8f * dt);
         if (len(s.cel) < 0.02f) s.cel = V3();
     }
-    float maxCel = s.c * 40.0f;
+    float maxCel = s.c * 40.0f;  // cap it, 0.9997c is plenty
     if (len(s.cel) > maxCel) s.cel = norm(s.cel) * maxCel;
     float g = gammaOf(s);
+    // my watch ticks dt, the city ticks gamma dt
     s.tau += dt;
     s.world += g * dt;
     V3 move = s.cel * dt;
