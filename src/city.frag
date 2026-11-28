@@ -19,6 +19,8 @@ uniform vec3 uSun;
 uniform float uSplit;
 uniform int uRaw;
 uniform int uSpp;
+uniform float uCarBeta;
+uniform int uTraffic;
 
 const float CELL = 40.0;
 const float LOT0 = 8.0;
@@ -40,6 +42,15 @@ const int CARGLASS = 8;
 const int SHAFT = 9;
 const int POD = 10;
 const int MAST = 11;
+const int MOVER = 12;
+
+// lanes  along z or x, offset, which way it drives
+// cross streets run half a gap behind so nobody crashes lol
+const float GAP = 80.0;
+const int LANES = 6;
+const vec3 LANE[6] = vec3[6](vec3(1.0, -1.25, 1.0), vec3(1.0, 1.25, -1.0),
+                             vec3(0.0, 1.25, 1.0), vec3(0.0, -1.25, -1.0),
+                             vec3(0.0, 161.25, 1.0), vec3(0.0, 158.75, -1.0));
 
 int fx;
 
@@ -92,6 +103,9 @@ struct Hit {
     int mat;
     ivec2 cell;
     int id;
+    vec3 lp;
+    vec3 mv;
+    vec3 nr;
 };
 
 void take(inout Hit h, float t, vec3 n, int mat, ivec2 c, int id) {
@@ -100,6 +114,9 @@ void take(inout Hit h, float t, vec3 n, int mat, ivec2 c, int id) {
     h.mat = mat;
     h.cell = c;
     h.id = id;
+    h.lp = vec3(0.0);
+    h.mv = vec3(0.0);
+    h.nr = n;
 }
 
 bool box(vec3 ro, vec3 rd, vec3 lo, vec3 hi, out float tn, out vec3 n) {
@@ -147,12 +164,138 @@ bool cyl(vec3 ro, vec3 rd, vec2 c, float r, float y0, float y1, out float t, out
     return true;
 }
 
+bool ballN(vec3 ro, vec3 rd, vec3 c, float r, out float t) {
+    vec3 oc = ro - c;
+    float a = dot(rd, rd);
+    float b = dot(oc, rd);
+    float d = b * b - a * (dot(oc, oc) - r * r);
+    t = 0.0;
+    if (d < 0.0) return false;
+    t = (-b - sqrt(d)) / a;
+    return t > 0.0;
+}
+
+bool trafficRoad(bool alongZ, float road) {
+    if (uTraffic == 0) return false;
+    return alongZ ? road == 0.0 : (road == 0.0 || road == 160.0);
+}
+
+// car or bus, x across y up z forward
+bool vehicle(vec3 o, vec3 d, bool bus, inout float best, out vec3 bn, out int part) {
+    bool hit = false;
+    float t;
+    vec3 n;
+    bn = vec3(0.0, 1.0, 0.0);
+    part = 0;
+    if (bus) {
+        if (box(o, d, vec3(-1.05, 0.35, -6.0), vec3(1.05, 3.2, 6.0), t, n) && t < best) {
+            best = t; bn = n; part = 3; hit = true;
+        }
+        for (int w = 0; w < 4; w++) {
+            vec3 wc = vec3((w & 1) == 0 ? 0.8 : -0.8, 0.5, (w & 2) == 0 ? 4.0 : -3.6);
+            if (ballN(o, d, wc, 0.5, t) && t < best) {
+                best = t; bn = normalize(o + d * t - wc); part = 2; hit = true;
+            }
+        }
+        return hit;
+    }
+    if (box(o, d, vec3(-0.9, 0.32, -2.25), vec3(0.9, 1.12, 2.25), t, n) && t < best) {
+        best = t; bn = n; part = 0; hit = true;
+    }
+    if (box(o, d, vec3(-0.82, 1.12, -1.45), vec3(0.82, 1.68, 0.95), t, n) && t < best) {
+        best = t; bn = n; part = 1; hit = true;
+    }
+    for (int w = 0; w < 4; w++) {
+        vec3 wc = vec3((w & 1) == 0 ? 0.78 : -0.78, 0.34, (w & 2) == 0 ? 1.45 : -1.45);
+        if (ballN(o, d, wc, 0.34, t) && t < best) {
+            best = t; bn = normalize(o + d * t - wc); part = 2; hit = true;
+        }
+    }
+    return hit;
+}
+
+// moving cars  pretend the car is parked and tilt the ray
+// ray dir plus car speed over c, then squash by gamma
+void testMovers(vec3 ro, vec3 rd, float t0, inout Hit h) {
+    if (uTraffic == 0) return;
+    bool delay = (fx & 8) != 0;
+    float bu = clamp(uCarBeta, 0.0, 0.995);
+    float gu = (fx & 16) != 0 ? 1.0 / sqrt(1.0 - bu * bu) : 1.0;
+    float v = bu * uC;
+    for (int L = 0; L < LANES; L++) {
+        vec3 ln = LANE[L];
+        bool alongZ = ln.x > 0.5;
+        float sg = ln.z;
+        float phase = alongZ ? 0.0 : GAP * 0.5;
+        vec3 o = alongZ ? vec3(ro.x - ln.y, ro.y, ro.z) : vec3(ro.z - ln.y, ro.y, ro.x);
+        vec3 dv = alongZ ? rd : rd.zyx;
+        o.z -= sg * v * t0 + phase;
+        if (delay) dv.z += sg * bu;
+        float s0 = 0.0;
+        float s1 = h.t;
+        if (abs(dv.x) < 1e-7) {
+            if (abs(o.x) > 1.35) continue;
+        } else {
+            float a = (-1.35 - o.x) / dv.x;
+            float b = (1.35 - o.x) / dv.x;
+            s0 = max(s0, min(a, b));
+            s1 = min(s1, max(a, b));
+        }
+        if (abs(dv.y) < 1e-7) {
+            if (o.y < 0.0 || o.y > 3.3) continue;
+        } else {
+            float a = -o.y / dv.y;
+            float b = (3.3 - o.y) / dv.y;
+            s0 = max(s0, min(a, b));
+            s1 = min(s1, max(a, b));
+        }
+        if (s0 >= s1) continue;
+        float a0 = o.z + dv.z * s0;
+        float a1 = o.z + dv.z * s1;
+        int k0 = int(ceil((min(a0, a1) - 13.0) / GAP));
+        int k1 = int(floor((max(a0, a1) + 13.0) / GAP));
+        int stepk = dv.z >= 0.0 ? 1 : -1;
+        int kStart = stepk > 0 ? k0 : k1;
+        int count = min(k1 - k0 + 1, 8);
+        for (int j = 0; j < count; j++) {
+            int k = kStart + stepk * j;
+            ivec2 id = ivec2(L, k);
+            if (hash2(id, 300u) < 0.3) continue;
+            bool bus = hash2(id, 301u) < 0.22;
+            float centre = float(k) * GAP + (hash2(id, 302u) - 0.5) * 12.0;
+            vec3 lo = vec3(o.x, o.y, (o.z - centre) * gu);
+            vec3 ld = vec3(dv.x, dv.y, dv.z * gu);
+            if (sg < 0.0) {
+                lo.xz = -lo.xz;
+                ld.xz = -ld.xz;
+            }
+            float best = h.t;
+            vec3 bn;
+            int part;
+            if (vehicle(lo, ld, bus, best, bn, part)) {
+                vec3 nn = bn;
+                if (sg < 0.0) nn.xz = -nn.xz;
+                vec3 nrest = alongZ ? nn : nn.zyx;
+                nn.z *= gu;
+                nn = normalize(nn);
+                take(h, best, alongZ ? nn : nn.zyx, MOVER, id, part + (bus ? 8 : 0));
+                h.nr = nrest;
+                h.lp = lo + ld * best;
+                h.mv = (alongZ ? vec3(0.0, 0.0, sg) : vec3(sg, 0.0, 0.0)) * bu;
+                break;
+            }
+        }
+    }
+}
+
 void testCars(ivec2 c, vec2 o, vec3 ro, vec3 rd, inout Hit h) {
     float t;
     vec3 n;
     for (int i = 0; i < 8; i++) {
         if (hash2(c, uint(40 + i)) < 0.55) continue;
         bool alongZ = i < 4;
+        float road = alongZ ? ((i & 2) == 0 ? o.x : o.x + CELL) : ((i & 2) == 0 ? o.y : o.y + CELL);
+        if (trafficRoad(alongZ, road)) continue;
         float edge = (i & 2) == 0 ? 3.2 : CELL - 3.2;
         float s = (i & 1) == 0 ? 12.0 : 27.0;
         vec3 ctr = alongZ ? vec3(o.x + edge, 0.0, o.y + s) : vec3(o.x + s, 0.0, o.y + edge);
@@ -220,7 +363,7 @@ void testTower(vec3 ro, vec3 rd, inout Hit h) {
     if (ball(ro, rd, cap, 5.5, t) && t < h.t) take(h, t, normalize(ro + rd * t - cap), POD, c, 1);
 }
 
-Hit trace(vec3 ro, vec3 rd, float tmax) {
+Hit trace(vec3 ro, vec3 rd, float tmax, float t0) {
     Hit h;
     take(h, tmax, vec3(0.0, 1.0, 0.0), SKY, ivec2(0), 0);
     if (rd.y < -1e-6) {
@@ -252,6 +395,7 @@ Hit trace(vec3 ro, vec3 rd, float tmax) {
             c.y += st.y;
         }
     }
+    testMovers(ro, rd, t0, h);
     return h;
 }
 
@@ -274,7 +418,43 @@ struct Surf {
     float cloudLit;
     float rcloud;
     float rcloudLit;
+    vec3 mv;
+    float din;
+    bool rel;
+    float drefl;
 };
+
+// light hitting a moving car, 7 dirs round the normal
+// keep these tiny, bigger arrays made everything 5 ms slower
+const int KS = 7;
+float gDk[KS];
+float gA[KS];
+float gB[KS];
+float gSumA;
+float gSumB;
+float gNSky;
+float gNGround;
+
+void skyGeom(vec3 dir, out float a, out float b) {
+    float up = clamp(dir.y, 0.0, 1.0);
+    float cs = max(dot(dir, uSun), 0.0);
+    a = mix(0.30, 0.15, sqrt(up));
+    b = 0.12 * (1.0 - up) * (1.0 - up) + 1.5 * pow(cs, 48.0);
+}
+
+// where a light looks from a moving frame
+// cos th' = (cos th + b)/(1 + b cos th)
+vec3 toFrame(vec3 s, vec3 b) {
+    float bl = length(b);
+    if (bl < 1e-6) return s;
+    vec3 nb = b / bl;
+    float c = dot(s, nb);
+    float c2 = (c + bl) / (1.0 + bl * c);
+    vec3 perp = s - c * nb;
+    float pl = length(perp);
+    if (pl < 1e-6) return nb * sign(c2);
+    return nb * c2 + perp / pl * sqrt(max(1.0 - c2 * c2, 0.0));
+}
 
 void clouds(vec3 ro, vec3 rd, out float alpha, out float lit) {
     alpha = 0.0;
@@ -550,6 +730,79 @@ void paintMat(vec3 p, vec3 n, ivec2 c, int id, inout Surf s) {
     }
 }
 
+void moverGlass(inout Surf s) {
+    s.rgb = vec3(0.03, 0.04, 0.05);
+    s.irr = 0.05;
+    s.uvr = 0.04;
+    s.spec = 0.3;
+}
+
+// q is the hit point on the car itself
+void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
+    vec3 cols[6] = vec3[6](vec3(0.72, 0.72, 0.70), vec3(0.03, 0.03, 0.035), vec3(0.45, 0.46, 0.48), vec3(0.55, 0.04, 0.03), vec3(0.06, 0.13, 0.42), vec3(0.85, 0.60, 0.04));
+    s.uvr = 0.05;
+    s.irr = 0.5;
+    s.spec = 0.12;
+    bool bus = part >= 8;
+    part &= 7;
+    if (part == 2) {
+        s.rgb = vec3(0.03);
+        s.irr = 0.3;
+        s.spec = 0.0;
+        return;
+    }
+    if (bus) {
+        s.rgb = hash2(id, 303u) < 0.5 ? vec3(0.62, 0.05, 0.04) : vec3(0.05, 0.32, 0.30);
+        if (q.y > 3.17) {
+            s.rgb = vec3(0.80, 0.80, 0.78);
+            return;
+        }
+        if (q.y < 0.6) {
+            s.rgb = vec3(0.06);
+            s.spec = 0.02;
+            return;
+        }
+        bool front = q.z > 5.97;
+        bool rear = q.z < -5.97;
+        if (front || rear) {
+            if (q.y > 0.75 && q.y < 1.0 && abs(abs(q.x) - 0.75) < 0.15) {
+                s.rgb = front ? vec3(0.92, 0.92, 0.86) : vec3(0.62, 0.015, 0.01);
+                s.spec = 0.0;
+                return;
+            }
+            if (front && q.y > 2.62 && q.y < 3.0 && abs(q.x) < 0.85) {
+                s.rgb = vec3(0.95, 0.55, 0.05);
+                s.irr = 0.6;
+                s.spec = 0.0;
+                return;
+            }
+            if (q.y > (front ? 1.2 : 1.6) && q.y < 2.55 && abs(q.x) < 0.9) moverGlass(s);
+            return;
+        }
+        if (q.y > 1.2 && q.y < 1.34) {
+            s.rgb = vec3(0.88, 0.87, 0.82);
+            return;
+        }
+        float m = abs(fract(q.z / 1.6 + 0.5) - 0.5) * 1.6;
+        if (q.y > 1.55 && q.y < 2.75 && m > 0.08 && abs(q.z) < 5.6) moverGlass(s);
+        return;
+    }
+    s.rgb = cols[int(hash2(id, 304u) * 6.0)];
+    if (part == 1) {
+        if (q.y < 1.67) moverGlass(s);
+        return;
+    }
+    if (q.y < 0.5) {
+        s.rgb = vec3(0.06);
+        s.spec = 0.02;
+        return;
+    }
+    if (abs(q.z) > 2.24 && q.y > 0.72 && q.y < 0.95 && abs(abs(q.x) - 0.6) < 0.22) {
+        s.rgb = q.z > 0.0 ? vec3(0.9, 0.9, 0.85) : vec3(0.62, 0.015, 0.01);
+        s.spec = 0.0;
+    }
+}
+
 void towerMat(vec3 p, vec3 n, int mat, int id, inout Surf s) {
     if (mat == SHAFT) {
         float band = step(0.93, fract(p.y / 18.0));
@@ -594,7 +847,11 @@ Surf shade(vec3 ro, vec3 rd) {
     s.cloudLit = 1.0;
     s.rcloud = 0.0;
     s.rcloudLit = 1.0;
-    Hit h = trace(ro, rd, 6000.0);
+    s.mv = vec3(0.0);
+    s.din = 1.0;
+    s.rel = false;
+    s.drefl = 1.0;
+    Hit h = trace(ro, rd, 6000.0, uTime);
     if (h.mat == SKY) {
         clouds(ro, rd, s.cloud, s.cloudLit);
         return s;
@@ -623,13 +880,58 @@ Surf shade(vec3 ro, vec3 rd) {
         s.rgb = vec3(0.03, 0.04, 0.05);
         s.irr = 0.05;
         s.spec = 0.3;
+    } else if (h.mat == MOVER) {
+        moverMat(h.lp, h.cell, h.id, s);
+        s.mv = h.mv;
     } else towerMat(p, n, h.mat, h.id, s);
-    float lit = trace(p + n * 0.05, uSun, 900.0).mat == SKY ? cloudShadow(p) : 0.0;
-    float up = 0.55 + 0.45 * n.y;
-    s.sunTerm = max(dot(n, uSun), 0.0) * lit;
+    float tp = uTime - ((fx & 8) != 0 ? h.t / uC : 0.0);
+    float lit = trace(p + n * 0.05, uSun, 900.0, tp).mat == SKY ? cloudShadow(p) : 0.0;
+    // cars get lit in their own frame
+    // shadow test stays in city frame, blocked is blocked
+    vec3 nl = n;
+    vec3 sunDir = uSun;
+    float bm = length(h.mv);
+    s.rel = h.mat == MOVER && (fx & 2) != 0 && bm > 1e-5;
+    if (s.rel) {
+        float gm = 1.0 / sqrt(1.0 - bm * bm);
+        nl = h.nr;
+        sunDir = toFrame(uSun, h.mv);
+        s.din = gm * (1.0 + dot(h.mv, uSun));
+        vec3 t1 = normalize(cross(nl, abs(nl.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+        vec3 t2 = cross(nl, t1);
+        gSumA = 0.0;
+        gSumB = 0.0;
+        gNSky = 0.0;
+        gNGround = 0.0;
+        for (int k = 0; k < KS; k++) {
+            float a = 1.0471976 * float(k);
+            vec3 dr = k == 0 ? nl : normalize(nl * 0.6427876 + (t1 * cos(a) + t2 * sin(a)) * 0.7660444);
+            vec3 dc = toFrame(dr, -h.mv);
+            gDk[k] = gm * (1.0 + dot(h.mv, dc));
+            skyGeom(dc, gA[k], gB[k]);
+            if (dc.y <= 0.0) gA[k] = -1.0;
+            if (dr.y > 0.0) {
+                float ra, rb;
+                skyGeom(dr, ra, rb);
+                gSumA += ra;
+                gSumB += rb;
+                gNSky += 1.0;
+            } else {
+                gNGround += 1.0;
+            }
+        }
+    }
+    float up = 0.55 + 0.45 * nl.y;
+    s.sunTerm = max(dot(nl, sunDir), 0.0) * lit;
     s.skyTerm = up * s.ao * mix(0.5, 1.0, s.canyon);
     s.bounce = 0.22 * (1.0 - 0.5 * up) * s.ao;
     s.refl = reflect(rd, n);
+    if (s.rel) {
+        float gm = 1.0 / sqrt(1.0 - bm * bm);
+        vec3 rr = reflect(toFrame(rd, h.mv), nl);
+        s.refl = toFrame(rr, -h.mv);
+        s.drefl = gm * (1.0 + dot(h.mv, s.refl));
+    }
     s.temp = 290.0 + 16.0 * s.sunTerm;
     s.fog = 1.0 - exp(-h.t / 1700.0);
     if (s.spec > 0.2) clouds(p, s.refl, s.rcloud, s.rcloudLit);
@@ -639,22 +941,27 @@ Surf shade(vec3 ro, vec3 rd) {
 float planck(float um, float T) {
     float a = 14388.0 / (um * T);
     if (a > 85.0) return 0.0;
-    return 1.191e8 / (pow(um, 5.0) * (exp(a) - 1.0));
+    float u2 = um * um;
+    return 1.191e8 / (u2 * u2 * um * (exp(a) - 1.0));
 }
 
 float ozone(float um) {
     return smoothstep(0.285, 0.32, um);
 }
 
-float skyRad(float um, float sunB, vec3 dir) {
+float skyRadDisc(float um, float sunB, vec3 dir, bool disc) {
     float sun = SUNK * sunB * ozone(um);
     float up = clamp(dir.y, 0.0, 1.0);
     float ray = pow(0.45 / um, 4.0);
     float cs = dot(dir, uSun);
     float rad = sun * (ray * mix(0.30, 0.15, sqrt(up)) + 0.12 * (1.0 - up) * (1.0 - up) + 1.5 * pow(max(cs, 0.0), 48.0));
-    if (cs > 0.99996) rad += sunB * ozone(um);
+    if (disc && cs > 0.99996) rad += sunB * ozone(um);
     rad += 0.8 * planck(um, 255.0);
     return rad;
+}
+
+float skyRad(float um, float sunB, vec3 dir) {
+    return skyRadDisc(um, sunB, dir, true);
 }
 
 float cloudRad(float sunL, float skyUp, float lit) {
@@ -679,11 +986,50 @@ float emitted(float um, Surf s) {
         return s.cloud > 0.0 ? mix(sk, cloudRad(sunL, skyUp, s.cloudLit), s.cloud) : sk;
     }
     float r = refl(um * 1000.0, s.rgb, s.uvr, s.irr);
-    float L = r * (sunL * (s.sunTerm + s.bounce) + 0.6 * s.skyTerm * skyUp);
+    // sun looks bluer or redder to a moving car
+    float sunDirect = sunL;
+    float skyIn = skyUp;
+    float groundIn = sunL;
+    if (s.rel) {
+        float us = um * s.din;
+        sunDirect = SUNK * planck(us, 5778.0) * ozone(us) * s.din * s.din * s.din;
+        // sky and ground from the car's view, as a ratio so parked cars look same
+        // no sun disc here or the wheels get white dots
+        float q = 0.45 / um;
+        q *= q;
+        float ds = sunL * (q * q * gSumA + gSumB) + gNSky * 0.8 * planck(um, 255.0);
+        float dg = gNGround * sunL;
+        float ns = 0.0, ng = 0.0;
+        for (int k = 0; k < KS; k++) {
+            float D = gDk[k];
+            float u2 = um * D;
+            float D2 = D * D;
+            float sun2 = SUNK * planck(u2, 5778.0) * ozone(u2) * D2 * D2 * D;
+            if (gA[k] >= 0.0) {
+                float q2 = 0.45 / u2;
+                q2 *= q2;
+                ns += sun2 * (q2 * q2 * gA[k] + gB[k]);
+                // cold sky glow, basically nothing below 2.5 um
+                if (u2 > 2.5) ns += 0.8 * planck(u2, 255.0) * D2 * D2 * D;
+            } else {
+                ng += sun2;
+            }
+        }
+        if (ds > 0.0) skyIn = skyUp * ns / ds;
+        if (dg > 0.0) groundIn = sunL * ng / dg;
+    }
+    float L = r * (sunDirect * s.sunTerm + groundIn * s.bounce + 0.6 * s.skyTerm * skyIn);
     if (s.spec > 0.0) {
         vec3 rr = s.refl.y > 0.0 ? s.refl : normalize(vec3(s.refl.x, 0.02, s.refl.z));
-        float sr = skyRad(um, sunB, rr);
-        if (s.rcloud > 0.0) sr = mix(sr, cloudRad(sunL, skyUp, s.rcloudLit), s.rcloud);
+        float ur = um * s.drefl;
+        float sBr = s.rel ? planck(ur, 5778.0) : sunB;
+        float sr = skyRad(ur, sBr, rr);
+        if (s.rcloud > 0.0) {
+            float sunLr = s.rel ? SUNK * sBr * ozone(ur) : sunL;
+            float skyUpR = s.rel ? skyRad(ur, sBr, vec3(0.0, 1.0, 0.0)) : skyUp;
+            sr = mix(sr, cloudRad(sunLr, skyUpR, s.rcloudLit), s.rcloud);
+        }
+        if (s.rel) sr *= pow(s.drefl, 5.0);
         L += s.spec * sr;
     }
     L += 0.92 * planck(um, s.temp);
@@ -731,16 +1077,27 @@ vec3 pixel(vec2 frag) {
 
     bool shift = (fx & 2) != 0;
     bool bright = (fx & 4) != 0;
-    float k = shift ? D : 1.0;
+    // extra doppler bc the car is moving too
+    float Dt = D;
+    Surf rs = s;
+    rs.rel = false;
+    rs.din = 1.0;
+    rs.drefl = 1.0;
+    float bm = length(s.mv);
+    if (bm > 1e-5) {
+        float gm = 1.0 / sqrt(1.0 - bm * bm);
+        Dt *= 1.0 / (gm * (1.0 + dot(s.mv, world)));
+    }
+    float k = shift ? Dt : 1.0;
     vec3 xyz = vec3(0.0);
     vec3 rest = vec3(0.0);
     for (int i = 0; i < BANDS; i++) {
         float l = 380.0 + 10.0 * float(i);
         vec3 w = cmf(l);
         xyz += w * emitted(l * 0.001 * k, s);
-        if (shift && !bright) rest += w * emitted(l * 0.001, s);
+        if (shift && !bright) rest += w * emitted(l * 0.001, rs);
     }
-    if (bright) xyz *= shift ? pow(D, 5.0) : pow(D, 4.0);
+    if (bright) xyz *= shift ? pow(Dt, 5.0) : pow(Dt, 4.0);
     if (shift && !bright) xyz *= rest.y / max(xyz.y, 1e-20);
 
     mat3 toRgb = mat3(3.2406, -0.9689, 0.0557, -1.5372, 1.8758, -0.2040, -0.4986, 0.0415, 1.0570);

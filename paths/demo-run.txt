@@ -1,0 +1,23 @@
+# Demo: stand on the corner while traffic passes, run up the avenue to 0.9c,
+# look back over your shoulder while still running forwards, then stop.
+#
+# Times are on YOUR watch. Render with:
+#   lightspeed.exe --path paths\demo-run.txt --video demo-run.mp4
+#
+# Fields: beta (your speed as a fraction of c), move (travel direction in
+# degrees, defaults to yaw), yaw, pitch, fov, split, car (traffic speed), c
+# (light speed in m/s), exp, fx (effect bits: 1 aberration, 2 colour,
+# 4 brightness, 8 light delay, 16 contraction), hud, traffic, pos x y z and
+# world (city time; both jump at their key).
+
+fps 60
+end 20
+
+key t 0     pos -5.6 1.7 -4  world 40  yaw 0 pitch 0 fov 75  beta 0  move 0  fx 31 hud 1
+key t 2     beta 0
+key t 7     beta 0.9
+key t 10    yaw 0
+key t 12    yaw 180
+key t 13.5  beta 0.9  yaw 180
+key t 15    yaw 0
+key t 17.5  beta 0

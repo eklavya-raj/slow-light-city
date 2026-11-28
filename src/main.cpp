@@ -1,3 +1,7 @@
+// todo
+// cars at different speeds, needs traffic lights first
+// cars look like boxes up close
+
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -5,6 +9,8 @@
 #include <GL/gl.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <map>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +33,7 @@ typedef char GLchar;
 #define GL_FRAMEBUFFER 0x8D40
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#define GL_BGRA 0x80E1
 
 #define GL_LIST(X) \
     X(GLuint, glCreateShader, GLenum) \
@@ -47,6 +54,7 @@ typedef char GLchar;
     X(void, glUniform2f, GLint, GLfloat, GLfloat) \
     X(void, glUniform3f, GLint, GLfloat, GLfloat, GLfloat) \
     X(void, glUniform1i, GLint, GLint) \
+    X(void, glUniform4fv, GLint, GLsizei, const GLfloat*) \
     X(void, glGenVertexArrays, GLsizei, GLuint*) \
     X(void, glBindVertexArray, GLuint) \
     X(void, glGenFramebuffers, GLsizei, GLuint*) \
@@ -155,14 +163,17 @@ static void whitePoint(float out[3]) {
 }
 
 struct Sim {
-    V3 pos = {0.0f, 1.7f, -2.0f};
+    V3 pos = {-6.0f, 1.7f, -4.0f};
     float yaw = 0.0f;
     float pitch = 0.0f;
     V3 cel;
     float c = 6.0f;
     double tau = 0.0;
     double world = 0.0;
-    int fx = 15;
+    int fx = 31;
+    float carBeta = 0.8f;
+    bool traffic = true;
+    bool hud = true;
     float exposure = 1.0f;
     float split = 0.0f;
     float fov = 70.0f;
@@ -271,7 +282,247 @@ static void draw(GLuint prog, const Sim& s, int w, int h, bool raw = false) {
     glUniform3f(glGetUniformLocation(prog, "uWhite"), gWhite[0], gWhite[1], gWhite[2]);
     glUniform3f(glGetUniformLocation(prog, "uSun"), sun.x, sun.y, sun.z);
     glUniform1f(glGetUniformLocation(prog, "uSplit"), s.split);
+    glUniform1f(glGetUniformLocation(prog, "uCarBeta"), s.carBeta);
+    glUniform1i(glGetUniformLocation(prog, "uTraffic"), s.traffic ? 1 : 0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+// hud  gdi draws the text, tiny shader puts it on top
+
+static const char* kHudFrag =
+    "#version 330\n"
+    "uniform sampler2D uTex;\n"
+    "uniform vec2 uRes;\n"
+    "uniform vec4 uCards[8];\n"
+    "uniform int uNCards;\n"
+    "uniform float uRad;\n"
+    "out vec4 o;\n"
+    "void main() {\n"
+    "    vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);\n"
+    "    float ca = 0.0;\n"
+    "    for (int i = 0; i < uNCards; i++) {\n"
+    "        vec2 h = uCards[i].zw * 0.5;\n"
+    "        vec2 q = abs(p - (uCards[i].xy + h)) - h + uRad;\n"
+    "        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRad;\n"
+    "        ca = max(ca, clamp(0.5 - d, 0.0, 1.0));\n"
+    "    }\n"
+    "    ca *= 0.84;\n"
+    "    vec4 t = texture(uTex, vec2(gl_FragCoord.x / uRes.x, 1.0 - gl_FragCoord.y / uRes.y));\n"
+    "    vec3 c = vec3(0.051, 0.059, 0.063) * ca;\n"
+    "    float a = ca;\n"
+    "    c = vec3(0.784, 1.0, 0.235) * t.g + c * (1.0 - t.g);\n"
+    "    a = t.g + a * (1.0 - t.g);\n"
+    "    c = vec3(t.b) + c * (1.0 - t.b);\n"
+    "    a = t.b + a * (1.0 - t.b);\n"
+    "    o = vec4(c, a);\n"
+    "}\n";
+
+static const COLORREF kLime = RGB(0, 255, 0);
+static const COLORREF kWhite = RGB(0, 0, 255);
+static const COLORREF kGrey = RGB(0, 0, 135);
+
+struct Hud {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    uint8_t* bits = nullptr;
+    int w = 0, h = 0;
+    int fontH = 0;
+    HFONT big = nullptr, mid = nullptr, label = nullptr, text = nullptr;
+    GLuint tex = 0, prog = 0;
+    int texW = 0, texH = 0;
+    std::vector<float> cards;
+    std::wstring last;
+    bool fontsLoaded = false;
+};
+static Hud gHud;
+static std::string gRoot;
+
+static HFONT makeFont(int px, int weight, const wchar_t* face) {
+    return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       ANTIALIASED_QUALITY, DEFAULT_PITCH, face);
+}
+
+static void hudFonts(Hud& u, int h) {
+    if (!u.fontsLoaded) {
+        u.fontsLoaded = true;
+        const char* files[] = {"BigShouldersDisplay[wght].ttf", "Barlow-SemiBold.ttf", "Barlow-Bold.ttf"};
+        for (const char* f : files) {
+            std::string p = gRoot + "\\library\\fonts\\" + f;
+            if (!AddFontResourceExA(p.c_str(), FR_PRIVATE, 0)) printf("font not loaded: %s\n", p.c_str());
+        }
+    }
+    if (u.fontH == h) return;
+    for (HFONT f : {u.big, u.mid, u.label, u.text})
+        if (f) DeleteObject(f);
+    float k = h / 1080.0f;
+    u.big = makeFont((int)(96 * k), FW_EXTRABOLD, L"Big Shoulders Display");
+    u.mid = makeFont((int)(66 * k), FW_BOLD, L"Big Shoulders Display");
+    u.label = makeFont((int)(21 * k), FW_SEMIBOLD, L"Barlow SemiBold");
+    u.text = makeFont((int)(25 * k), FW_SEMIBOLD, L"Barlow SemiBold");
+    u.fontH = h;
+}
+
+static void hudSurface(Hud& u, int w, int h) {
+    if (u.w == w && u.h == h && u.dc) return;
+    if (u.bmp) DeleteObject(u.bmp);
+    if (!u.dc) u.dc = CreateCompatibleDC(nullptr);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    u.bmp = CreateDIBSection(u.dc, &bi, DIB_RGB_COLORS, (void**)&u.bits, nullptr, 0);
+    SelectObject(u.dc, u.bmp);
+    SetBkMode(u.dc, TRANSPARENT);
+    u.w = w;
+    u.h = h;
+    u.last.clear();
+}
+
+struct HudText {
+    HFONT font;
+    int x, y;
+    COLORREF col;
+    int align;
+    int track;
+    std::wstring s;
+};
+
+static void hudPut(std::vector<HudText>& out, HFONT f, float x, float y, COLORREF col, const std::wstring& s, int align = 0,
+                   int track = 0) {
+    out.push_back({f, (int)lroundf(x), (int)lroundf(y), col, align, track, s});
+}
+
+static std::wstring wfmt(const wchar_t* f, ...) {
+    wchar_t buf[256];
+    va_list a;
+    va_start(a, f);
+    _vsnwprintf(buf, 255, f, a);
+    va_end(a);
+    buf[255] = 0;
+    return buf;
+}
+
+static float gammaOf(const Sim& s);
+static V3 betaOf(const Sim& s);
+
+static void hudLayout(Hud& u, const Sim& s, int w, int h, std::vector<HudText>& t) {
+    float k = h / 1080.0f;
+    u.cards.clear();
+    auto card = [&](float x, float y, float cw, float ch) {
+        u.cards.insert(u.cards.end(), {x * k, y * k, cw * k, ch * k});
+    };
+    float W = w / k;
+    int tr = (int)lroundf(2.5f * k);
+    V3 b = betaOf(s);
+    float bl = len(b);
+    float g = 1.0f / sqrtf(std::max(1.0f - bl * bl, 1e-8f));
+
+    // y is the baseline not the top
+    // speed
+    card(40, 826, 300, 214);
+    hudPut(t, u.label, 66 * k, 868 * k, kGrey, L"SPEED", 0, tr);
+    hudPut(t, u.big, 62 * k, 972 * k, kLime, bl >= 0.99f ? wfmt(L"%.3fc", bl) : wfmt(L"%.2fc", bl));
+    hudPut(t, u.text, 66 * k, 1012 * k, kWhite, wfmt(L"%.1f m/s", bl * s.c));
+
+    // clocks
+    card(356, 826, 470, 214);
+    hudPut(t, u.label, 382 * k, 868 * k, kGrey, L"YOUR WATCH", 0, tr);
+    hudPut(t, u.mid, 380 * k, 950 * k, kWhite, wfmt(L"%.1f s", s.tau));
+    hudPut(t, u.label, 606 * k, 868 * k, kGrey, L"CITY CLOCKS", 0, tr);
+    hudPut(t, u.mid, 604 * k, 950 * k, kWhite, wfmt(L"%.1f s", s.world));
+    hudPut(t, u.text, 382 * k, 1012 * k, kLime,
+           g < 1.005f ? std::wstring(L"Your time runs at the city's pace")
+                      : wfmt(L"Your time runs %.2fx slower", g));
+
+    // effects
+    const wchar_t* names[5] = {L"ABERRATION", L"DOPPLER COLOUR", L"BRIGHTNESS", L"LIGHT DELAY", L"LENGTH CONTRACTION"};
+    bool split = s.split > 0.0f && s.split < 1.0f;
+    if (!split) card(40, 40, 384, 256);
+    if (!split) hudPut(t, u.label, 66 * k, 82 * k, kGrey, L"EFFECTS", 0, tr);
+    for (int i = 0; i < 5 && !split; i++) {
+        bool on = (s.fx >> i) & 1;
+        hudPut(t, u.text, 66 * k, (124 + 38 * i) * k, on ? kLime : kGrey, std::wstring(names[i]) + (on ? L"" : L"  OFF"), 0,
+               (int)lroundf(1.0f * k));
+    }
+
+    // light and traffic
+    float rw = 270;
+    float rx = W - 40 - rw;
+    card(rx, 40, rw, s.traffic ? 244 : 134);
+    hudPut(t, u.label, (rx + 26) * k, 82 * k, kGrey, L"LIGHT SPEED", 0, tr);
+    hudPut(t, u.mid, (rx + 24) * k, 152 * k, kWhite, wfmt(L"%.1f m/s", s.c));
+    if (s.traffic) {
+        hudPut(t, u.label, (rx + 26) * k, 192 * k, kGrey, L"TRAFFIC", 0, tr);
+        hudPut(t, u.mid, (rx + 24) * k, 262 * k, kWhite, wfmt(L"%.2fc", s.carBeta));
+    }
+
+    // split view labels
+    if (s.split > 0.0f && s.split < 1.0f) {
+        float xl = s.split * W * 0.5f;
+        float xr = (s.split * W + W) * 0.5f;
+        card(xl - 110, 40, 220, 56);
+        card(xr - 130, 40, 260, 56);
+        hudPut(t, u.text, xl * k, 77 * k, kWhite, L"NEWTON", 1, tr);
+        hudPut(t, u.text, xr * k, 77 * k, kLime, L"RELATIVITY", 1, tr);
+    }
+}
+
+static void hudDraw(const Sim& s, int w, int h) {
+    Hud& u = gHud;
+    if (!u.prog) {
+        GLuint vs = compile(GL_VERTEX_SHADER, kVert);
+        GLuint fs = compile(GL_FRAGMENT_SHADER, kHudFrag);
+        u.prog = glCreateProgram();
+        glAttachShader(u.prog, vs);
+        glAttachShader(u.prog, fs);
+        glLinkProgram(u.prog);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        glGenTextures(1, &u.tex);
+    }
+    hudSurface(u, w, h);
+    hudFonts(u, h);
+    std::vector<HudText> t;
+    hudLayout(u, s, w, h, t);
+    std::wstring sig;
+    for (auto& x : t) sig += x.s + L"|" + std::to_wstring(x.x) + L"," + std::to_wstring(x.y) + L"," + std::to_wstring(x.col);
+    glBindTexture(GL_TEXTURE_2D, u.tex);
+    if (sig != u.last || u.texW != w || u.texH != h) {
+        memset(u.bits, 0, (size_t)w * h * 4);
+        for (auto& x : t) {
+            SelectObject(u.dc, x.font);
+            SetTextColor(u.dc, x.col);
+            SetTextCharacterExtra(u.dc, x.track);
+            SetTextAlign(u.dc, TA_BASELINE | (x.align == 1 ? TA_CENTER : x.align == 2 ? TA_RIGHT : TA_LEFT));
+            TextOutW(u.dc, x.x, x.y, x.s.c_str(), (int)x.s.size());
+        }
+        GdiFlush();
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        if (u.texW != w || u.texH != h) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, u.bits);
+            u.texW = w;
+            u.texH = h;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_BGRA, GL_UNSIGNED_BYTE, u.bits);
+        }
+        u.last = sig;
+    }
+    glViewport(0, 0, w, h);
+    glUseProgram(u.prog);
+    glUniform2f(glGetUniformLocation(u.prog, "uRes"), (float)w, (float)h);
+    int n = (int)u.cards.size() / 4;
+    glUniform4fv(glGetUniformLocation(u.prog, "uCards"), n, u.cards.data());
+    glUniform1i(glGetUniformLocation(u.prog, "uNCards"), n);
+    glUniform1f(glGetUniformLocation(u.prog, "uRad"), 10.0f * h / 1080.0f);
+    glUniform1i(glGetUniformLocation(u.prog, "uTex"), 0);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_BLEND);
 }
 
 static uint32_t gCrc[256];
@@ -359,6 +610,8 @@ static bool shoot(GLuint prog, const Sim& s, int w, int h, const std::string& pa
     std::vector<uint8_t> px((size_t)w * h * 3);
     if (ok) {
         draw(prog, s, w, h);
+        if (s.hud) hudDraw(s, w, h);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px.data());
     }
@@ -416,6 +669,228 @@ static float targetGain(GLuint prog, const Sim& s, float* mean = nullptr, float*
     return std::min(kMeterKey / std::max(m, 1e-6f), kPeakKey / std::max(p, 1e-6f));
 }
 
+// camera paths, keys are on my watch not city time
+// moves same as live mode so the clocks stay right
+
+static const float kDeg = 3.14159265f / 180.0f;
+
+struct PathKey {
+    float t = 0;
+    std::map<std::string, float> v;
+    bool hasPos = false;
+    V3 pos;
+};
+
+static bool loadPath(const std::string& file, std::vector<PathKey>& keys, float& fps, float& end) {
+    static const char* known[] = {"beta", "move", "yaw", "pitch", "fov", "split", "car", "c", "exp", "fx", "hud", "traffic", "world"};
+    std::ifstream f(file);
+    if (!f) {
+        printf("cannot read %s\n", file.c_str());
+        return false;
+    }
+    std::string line;
+    int ln = 0;
+    while (std::getline(f, line)) {
+        ln++;
+        size_t cut = line.find('#');
+        if (cut != std::string::npos) line.resize(cut);
+        std::istringstream ss(line);
+        std::string word;
+        if (!(ss >> word)) continue;
+        if (word == "fps") {
+            ss >> fps;
+            continue;
+        }
+        if (word == "end") {
+            ss >> end;
+            continue;
+        }
+        if (word != "key") {
+            printf("%s:%d: unknown line '%s'\n", file.c_str(), ln, word.c_str());
+            return false;
+        }
+        PathKey k;
+        std::string name;
+        while (ss >> name) {
+            if (name == "pos") {
+                if (!(ss >> k.pos.x >> k.pos.y >> k.pos.z)) {
+                    printf("%s:%d: pos needs three numbers\n", file.c_str(), ln);
+                    return false;
+                }
+                k.hasPos = true;
+                continue;
+            }
+            float x;
+            if (!(ss >> x)) {
+                printf("%s:%d: '%s' needs a number\n", file.c_str(), ln, name.c_str());
+                return false;
+            }
+            if (name == "t") {
+                k.t = x;
+                continue;
+            }
+            bool ok = false;
+            for (const char* q : known) ok = ok || name == q;
+            if (!ok) {
+                printf("%s:%d: unknown field '%s'\n", file.c_str(), ln, name.c_str());
+                return false;
+            }
+            k.v[name] = x;
+        }
+        keys.push_back(k);
+    }
+    std::stable_sort(keys.begin(), keys.end(), [](const PathKey& a, const PathKey& b) { return a.t < b.t; });
+    if (keys.empty()) {
+        printf("%s: no keys\n", file.c_str());
+        return false;
+    }
+    if (end <= 0) end = keys.back().t;
+    return true;
+}
+
+static float pathValue(const std::vector<PathKey>& keys, const char* name, float t, float def, bool step = false,
+                       bool* found = nullptr) {
+    const PathKey* a = nullptr;
+    const PathKey* b = nullptr;
+    for (auto& k : keys) {
+        if (!k.v.count(name)) continue;
+        if (k.t <= t) a = &k;
+        else if (!b) b = &k;
+    }
+    if (found) *found = a || b;
+    if (!a && !b) return def;
+    if (!a) return b->v.at(name);
+    float va = a->v.at(name);
+    if (step || !b) return va;
+    float u = (t - a->t) / std::max(b->t - a->t, 1e-6f);
+    u = u * u * (3.0f - 2.0f * u);
+    return va + (b->v.at(name) - va) * u;
+}
+
+static int renderPath(GLuint prog, Sim s, const std::string& pathFile, const std::string& video,
+                      const std::string& framesDir, int w, int h, int spp) {
+    std::vector<PathKey> keys;
+    float fps = 60.0f, end = 0.0f;
+    if (!loadPath(pathFile, keys, fps, end)) return 1;
+    int n = std::max(1, (int)ceilf(end * fps - 1e-3f));
+    float dt = 1.0f / fps;
+
+    GLuint tex = 0, fbo = 0;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        printf("framebuffer incomplete\n");
+        return 1;
+    }
+
+    FILE* pipe = nullptr;
+    std::string base;
+    if (!video.empty()) {
+        char cmd[2048];
+        snprintf(cmd, sizeof cmd,
+                 "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s %dx%d -r %g -i - "
+                 "-vf \"vflip,scale=out_color_matrix=bt709:out_range=tv\" -c:v libx264 -preset slow -crf 12 "
+                 "-pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 -movflags +faststart \"%s\"",
+                 w, h, fps, video.c_str());
+        pipe = _popen(cmd, "wb");
+        if (!pipe) {
+            printf("cannot start ffmpeg\n");
+            return 1;
+        }
+        base = video.substr(0, video.find_last_of('.'));
+    }
+    if (!framesDir.empty()) {
+        CreateDirectoryA(framesDir.c_str(), nullptr);
+        if (base.empty()) base = framesDir + "\\telemetry";
+    }
+    FILE* csv = fopen((base + ".csv").c_str(), "w");
+    if (csv) fprintf(csv, "frame,your_watch_s,city_s,beta,gamma,x,y,z,yaw_deg,pitch_deg,fx,car_beta,light_mps\n");
+
+    s.useShotBeta = false;
+    s.spp = spp;
+    size_t nextCut = 0;
+    int inside = 0;
+    std::vector<uint8_t> px((size_t)w * h * 3);
+    LARGE_INTEGER f0, a0, a1;
+    QueryPerformanceFrequency(&f0);
+    QueryPerformanceCounter(&a0);
+    printf("%s: %d frames at %gx%g, %g fps, %d samples\n", pathFile.c_str(), n, (float)w, (float)h, fps, spp);
+    for (int f = 0; f < n; f++) {
+        float tau = f * dt;
+        while (nextCut < keys.size() && keys[nextCut].t <= tau + 1e-5f) {
+            const PathKey& k = keys[nextCut++];
+            if (k.hasPos) s.pos = k.pos;
+            if (k.v.count("world")) s.world = k.v.at("world");
+        }
+        s.yaw = pathValue(keys, "yaw", tau, 0.0f) * kDeg;
+        s.pitch = pathValue(keys, "pitch", tau, 0.0f) * kDeg;
+        s.fov = pathValue(keys, "fov", tau, 70.0f);
+        s.split = pathValue(keys, "split", tau, 0.0f);
+        s.carBeta = pathValue(keys, "car", tau, 0.8f);
+        s.c = pathValue(keys, "c", tau, 6.0f);
+        s.exposure = pathValue(keys, "exp", tau, 1.0f);
+        s.fx = (int)pathValue(keys, "fx", tau, 31.0f, true);
+        s.hud = pathValue(keys, "hud", tau, 1.0f, true) != 0.0f;
+        s.traffic = pathValue(keys, "traffic", tau, 1.0f, true) != 0.0f;
+        float beta = std::max(0.0f, std::min(pathValue(keys, "beta", tau, 0.0f), 0.9999f));
+        bool hasMove = false;
+        float mv = pathValue(keys, "move", tau, 0.0f, false, &hasMove);
+        float moveYaw = hasMove ? mv * kDeg : s.yaw;
+        float g = 1.0f / sqrtf(1.0f - beta * beta);
+        s.cel = v3(sinf(moveYaw), 0.0f, cosf(moveYaw)) * (g * beta * s.c);
+        s.tau = tau;
+
+        if (s.autoExp) {
+            float target = targetGain(prog, s);
+            if (f == 0) s.gain = target;
+            else s.gain = expf(logf(s.gain) + (logf(target) - logf(s.gain)) * (1.0f - expf(-dt / 0.35f)));
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        draw(prog, s, w, h);
+        if (s.hud) hudDraw(s, w, h);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+        if (pipe && fwrite(px.data(), 1, px.size(), pipe) != px.size()) {
+            printf("ffmpeg stopped taking frames at frame %d\n", f);
+            break;
+        }
+        if (!framesDir.empty()) {
+            char name[64];
+            snprintf(name, sizeof name, "\\%05d.png", f);
+            writePng(framesDir + name, w, h, px);
+        }
+        if (csv)
+            fprintf(csv, "%d,%.4f,%.4f,%.5f,%.5f,%.3f,%.3f,%.3f,%.2f,%.2f,%d,%.3f,%.3f\n", f, s.tau, s.world, beta, g, s.pos.x,
+                    s.pos.y, s.pos.z, s.yaw / kDeg, s.pitch / kDeg, s.fx, s.carBeta, s.c);
+        if (insideBuilding(s.pos)) inside++;
+        s.world += g * dt;
+        s.pos = s.pos + s.cel * dt;
+        if ((f + 1) % 60 == 0 || f + 1 == n) {
+            QueryPerformanceCounter(&a1);
+            double sec = (a1.QuadPart - a0.QuadPart) / (double)f0.QuadPart;
+            printf("  frame %d/%d  %.1f s elapsed, %.0f ms per frame\n", f + 1, n, sec, sec * 1000.0 / (f + 1));
+        }
+    }
+    if (csv) fclose(csv);
+    int rc = pipe ? _pclose(pipe) : 0;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteTextures(1, &tex);
+    if (inside) printf("warning: the camera was inside a building for %d frames\n", inside);
+    if (rc != 0) {
+        printf("ffmpeg failed (%d)\n", rc);
+        return 1;
+    }
+    if (!video.empty()) printf("saved %s\n", video.c_str());
+    printf("telemetry %s.csv\n", base.c_str());
+    return 0;
+}
+
 static Sim gSim;
 static bool gCaptured = false;
 static bool gQuit = false;
@@ -450,7 +925,12 @@ static void onKey(HWND hw, WPARAM k) {
     case '2': s.fx ^= 2; break;
     case '3': s.fx ^= 4; break;
     case '4': s.fx ^= 8; break;
-    case '0': s.fx = s.fx ? 0 : 15; break;
+    case '5': s.fx ^= 16; break;
+    case '0': s.fx = s.fx ? 0 : 31; break;
+    case 'T': s.traffic = !s.traffic; break;
+    case 'H': s.hud = !s.hud; break;
+    case 'N': s.carBeta = std::max(0.0f, s.carBeta - 0.05f); break;
+    case 'M': s.carBeta = std::min(0.99f, s.carBeta + 0.05f); break;
     case 'V': s.split = s.split > 0.0f ? 0.0f : 0.5f; break;
     case 'E': s.autoExp = !s.autoExp; break;
     case 'Q': s.spp = s.spp == 1 ? 4 : 1; break;
@@ -548,8 +1028,10 @@ int main(int argc, char** argv) {
     whitePoint(gWhite);
     std::string dir = exeDir();
     std::string fragPath = dir + "\\src\\city.frag";
+    gRoot = dir + "\\..\\..\\..";
 
-    std::string shotPath;
+    std::string shotPath, pathFile, videoOut, framesOut;
+    int hudArg = -1;
     int shotW = 1920, shotH = 1080;
     int bench = 0;
     int shotSpp = 16;
@@ -572,6 +1054,13 @@ int main(int argc, char** argv) {
         else if (a == "--fixed") s.autoExp = false;
         else if (a == "--bench") { bench = (int)num(1); i++; }
         else if (a == "--spp") { shotSpp = (int)num(1); i++; }
+        else if (a == "--carbeta") { s.carBeta = num(1); i++; }
+        else if (a == "--traffic") { s.traffic = num(1) != 0.0f; i++; }
+        else if (a == "--hud") { hudArg = (int)num(1); i++; }
+        else if (a == "--path" && i + 1 < argc) pathFile = argv[++i];
+        else if (a == "--video" && i + 1 < argc) videoOut = argv[++i];
+        else if (a == "--frames" && i + 1 < argc) framesOut = argv[++i];
+        else if (a == "--frag" && i + 1 < argc) fragPath = argv[++i];
         else if (a == "--beta") {
             V3 f, r, u;
             basis(s, f, r, u);
@@ -580,7 +1069,13 @@ int main(int argc, char** argv) {
             i++;
         }
     }
-    bool shotMode = !shotPath.empty();
+    bool pathMode = !pathFile.empty();
+    bool shotMode = !shotPath.empty() || pathMode;
+    if (pathMode && videoOut.empty() && framesOut.empty()) {
+        printf("--path needs --video out.mp4 and/or --frames folder\n");
+        return 1;
+    }
+    s.hud = hudArg < 0 ? !shotMode : hudArg != 0;
     if (shotMode && s.useShotBeta) {
         V3 f, r, u;
         basis(s, f, r, u);
@@ -618,6 +1113,8 @@ int main(int argc, char** argv) {
     glBindVertexArray(vao);
     GLuint prog = buildProgram(fragPath);
     if (!prog) return 1;
+
+    if (pathMode) return renderPath(prog, s, pathFile, videoOut, framesOut, shotW, shotH, shotSpp);
 
     if (shotMode) {
         float m = 0, p = 0;
@@ -661,7 +1158,8 @@ int main(int argc, char** argv) {
     RegisterRawInputDevices(&rid, 1, sizeof rid);
 
     printf("click to look around, WASD to move, Shift to push harder, Space to stop\n");
-    printf("1 aberration  2 colour shift  3 brightness  4 light delay  0 all  V split view\n");
+    printf("1 aberration  2 colour shift  3 brightness  4 light delay  5 length contraction  0 all  V split view\n");
+    printf("T traffic on/off  N M car speed down/up  H heads-up display\n");
     printf("[ ] light speed  - = exposure  E auto exposure  Q smooth edges  F5 reload shader  F12 screenshot  R reset  Esc release/quit\n");
 
     CreateDirectoryA((dir + "\\shots").c_str(), nullptr);
@@ -706,6 +1204,7 @@ int main(int argc, char** argv) {
             s.spp = keep;
         }
         draw(prog, s, gW, gH);
+        if (s.hud) hudDraw(s, gW, gH);
         SwapBuffers(dc);
         frames++;
         titleTimer += dt;
@@ -714,9 +1213,10 @@ int main(int argc, char** argv) {
             float bl = len(b);
             char t[256];
             snprintf(t, sizeof t,
-                     "lightspeed | v = %.3f c (%.1f m/s)  gamma %.2f  light %.2f m/s | your watch %.1f s  world %.1f s | %s%s%s%s | %.0f fps",
-                     bl, bl * s.c, gammaOf(s), s.c, s.tau, s.world, (s.fx & 1) ? "ABR " : "", (s.fx & 2) ? "DOP " : "",
-                     (s.fx & 4) ? "BRI " : "", (s.fx & 8) ? "DLY" : "", frames / titleTimer);
+                     "lightspeed | v = %.3f c (%.1f m/s)  gamma %.2f  light %.2f m/s | cars %.2f c | your watch %.1f s  world %.1f s | %s%s%s%s%s | %.0f fps",
+                     bl, bl * s.c, gammaOf(s), s.c, s.traffic ? s.carBeta : 0.0f, s.tau, s.world, (s.fx & 1) ? "ABR " : "",
+                     (s.fx & 2) ? "DOP " : "", (s.fx & 4) ? "BRI " : "", (s.fx & 8) ? "DLY " : "", (s.fx & 16) ? "LEN" : "",
+                     frames / titleTimer);
             SetWindowTextA(hw, t);
             titleTimer = 0;
             frames = 0;
