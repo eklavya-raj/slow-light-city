@@ -198,6 +198,40 @@ bool ballN(vec3 ro, vec3 rd, vec3 c, float r, out float t) {
     return t > 0.0;
 }
 
+// tyre = short cylinder on the x axis, round side plus the flat face
+// d doesnt have to be unit length (moving cars squash it)
+bool wheel(vec3 o, vec3 d, vec3 c, float r, float hw, out float t, out vec3 n) {
+    vec3 oc = o - c;
+    vec2 q = oc.yz, e = d.yz;
+    bool hit = false;
+    t = 1e9;
+    n = vec3(0.0);
+    float a = dot(e, e);
+    if (a > 1e-12) {
+        float b = dot(q, e);
+        float k = b * b - a * (dot(q, q) - r * r);
+        if (k >= 0.0) {
+            float tt = (-b - sqrt(k)) / a;
+            if (tt > 0.0 && abs(oc.x + d.x * tt) <= hw) {
+                t = tt;
+                n = normalize(vec3(0.0, q + e * tt));
+                hit = true;
+            }
+        }
+    }
+    if (abs(d.x) > 1e-9) {
+        float sg = oc.x > 0.0 ? 1.0 : -1.0;
+        float tt = (sg * hw - oc.x) / d.x;
+        vec2 pp = q + e * tt;
+        if (tt > 0.0 && tt < t && dot(pp, pp) <= r * r) {
+            t = tt;
+            n = vec3(sg, 0.0, 0.0);
+            hit = true;
+        }
+    }
+    return hit;
+}
+
 bool trafficRoad(bool alongZ, float road) {
     if (uTraffic == 0) return false;
     return alongZ ? road == 0.0 : (road == 0.0 || road == 160.0);
@@ -216,8 +250,8 @@ bool vehicle(vec3 o, vec3 d, bool bus, inout float best, out vec3 bn, out int pa
         }
         for (int w = 0; w < 4; w++) {
             vec3 wc = vec3((w & 1) == 0 ? 0.8 : -0.8, 0.5, (w & 2) == 0 ? 4.0 : -3.6);
-            if (ballN(o, d, wc, 0.5, t) && t < best) {
-                best = t; bn = normalize(o + d * t - wc); part = 2; hit = true;
+            if (wheel(o, d, wc, 0.5, 0.16, t, n) && t < best) {
+                best = t; bn = n; part = 2; hit = true;
             }
         }
         return hit;
@@ -230,8 +264,8 @@ bool vehicle(vec3 o, vec3 d, bool bus, inout float best, out vec3 bn, out int pa
     }
     for (int w = 0; w < 4; w++) {
         vec3 wc = vec3((w & 1) == 0 ? 0.78 : -0.78, 0.34, (w & 2) == 0 ? 1.45 : -1.45);
-        if (ballN(o, d, wc, 0.34, t) && t < best) {
-            best = t; bn = normalize(o + d * t - wc); part = 2; hit = true;
+        if (wheel(o, d, wc, 0.34, 0.13, t, n) && t < best) {
+            best = t; bn = n; part = 2; hit = true;
         }
     }
     return hit;
@@ -331,7 +365,13 @@ void testCars(ivec2 c, vec2 o, vec3 ro, vec3 rd, inout Hit h) {
         vec3 ln = alongZ ? vec3(0.0, 0.0, 1.45) : vec3(1.45, 0.0, 0.0);
         for (int w = 0; w < 4; w++) {
             vec3 wc = ctr + vec3(0.0, 0.34, 0.0) + ax * ((w & 1) == 0 ? 1.0 : -1.0) + ln * ((w & 2) == 0 ? 1.0 : -1.0);
-            if (ball(ro, rd, wc, 0.34, t) && t < h.t) take(h, t, normalize(ro + rd * t - wc), METAL, c, 99);
+            bool hitW = alongZ ? wheel(ro, rd, wc, 0.34, 0.13, t, n) : wheel(ro.zyx, rd.zyx, wc.zyx, 0.34, 0.13, t, n);
+            if (hitW && t < h.t) {
+                // grey hub in the middle of the flat face
+                vec3 wp = ro + rd * t - wc;
+                bool hub = abs(alongZ ? n.x : n.x) > 0.5 && length(alongZ ? wp.yz : wp.yx) < 0.2;
+                take(h, t, alongZ ? n : n.zyx, METAL, c, hub ? 98 : 99);
+            }
         }
     }
 }
@@ -742,7 +782,7 @@ void groundMat(vec3 p, inout Surf s) {
     float lane = alongZ && !alongX ? dx : (alongX && !alongZ ? dz : 9.0);
     float track = 1.0 - 0.16 * (1.0 - smoothstep(0.0, 0.5, abs(abs(lane - 1.25) - 0.75)));
     s.rgb *= track;
-    float wear = 0.6 * smoothstep(0.6, 0.85, fbm(p.xz * 2.1 + 17.0, 4));
+    float wear = 0.45 * smoothstep(0.55, 0.85, fbm(p.xz * 0.9 + 17.0, 3));
     bool centre = (alongZ && !alongX && dx < 0.12 && fract(p.z / 8.0) < 0.5) || (alongX && !alongZ && dz < 0.12 && fract(p.x / 8.0) < 0.5);
     bool zebra = (alongZ && !alongX && dz > 5.6 && dz < 8.6 && dx < 4.4 && fract(p.x / 1.1) < 0.5) ||
                  (alongX && !alongZ && dx > 5.6 && dx < 8.6 && dz < 4.4 && fract(p.z / 1.1) < 0.5);
@@ -800,6 +840,13 @@ void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
         s.rgb = vec3(0.03);
         s.irr = 0.3;
         s.spec = 0.0;
+        // hub caps, otherwise its just black pucks
+        vec2 wc = bus ? vec2(0.5, q.z > 0.0 ? 4.0 : -3.6) : vec2(0.34, q.z > 0.0 ? 1.45 : -1.45);
+        float face = bus ? 0.96 : 0.91;
+        if (abs(abs(q.x) - face) < 0.01 && length(q.yz - wc) < (bus ? 0.28 : 0.2)) {
+            s.rgb = vec3(0.30, 0.31, 0.32);
+            s.spec = 0.05;
+        }
         return;
     }
     if (bus) {
