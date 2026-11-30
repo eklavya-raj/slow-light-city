@@ -60,6 +60,19 @@ uint pcg(uint v) {
     return (w >> 22u) ^ w;
 }
 
+// 3d value noise for the leaves
+float h3(ivec3 i) {
+    return float(pcg(uint(i.x) * 73856093u ^ uint(i.y) * 19349663u ^ uint(i.z) * 83492791u) & 65535u) / 65535.0;
+}
+
+float noise3(vec3 p) {
+    ivec3 i = ivec3(floor(p));
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(h3(i), h3(i + ivec3(1, 0, 0)), f.x), mix(h3(i + ivec3(0, 1, 0)), h3(i + ivec3(1, 1, 0)), f.x), f.y),
+               mix(mix(h3(i + ivec3(0, 0, 1)), h3(i + ivec3(1, 0, 1)), f.x), mix(h3(i + ivec3(0, 1, 1)), h3(i + ivec3(1, 1, 1)), f.x), f.y), f.z);
+}
+
 uint gSeed;
 int gSample;
 int gSamples;
@@ -232,10 +245,86 @@ bool wheel(vec3 o, vec3 d, vec3 c, float r, float hw, out float t, out vec3 n) {
     return hit;
 }
 
+// leaf clump: march through the ball, leaves where the noise says so
+// ragged edge with sky showing through instead of a perfect ball
+bool leaves(vec3 ro, vec3 rd, vec3 c, float r, float tmax, out float t, out vec3 n) {
+    vec3 oc = ro - c;
+    float b = dot(oc, rd);
+    float k = b * b - dot(oc, oc) + r * r;
+    t = 0.0;
+    n = vec3(0.0, 1.0, 0.0);
+    if (k < 0.0) return false;
+    float sk = sqrt(k);
+    float t0 = max(-b - sk, 0.0), t1 = min(-b + sk, tmax);
+    if (t0 >= t1) return false;
+    float st = max((t1 - t0) / 14.0, 0.12);
+    float tt = t0 + st * rnd();
+    for (int i = 0; i < 16; i++) {
+        if (tt > t1) break;
+        vec3 p = ro + rd * tt;
+        vec3 l = (p - c) / r;
+        float f = 1.0 - dot(l, l) + 0.85 * (noise3(p * 1.25) - 0.5) + 0.45 * (noise3(p * 3.3) - 0.5);
+        if (f > 0.2) {
+            t = tt;
+            n = normalize(l + 0.6 * (vec3(noise3(p * 2.1 + 5.0), noise3(p * 2.1 + 9.0), noise3(p * 2.1 + 13.0)) - 0.5));
+            return true;
+        }
+        tt += st;
+    }
+    return false;
+}
+
 bool trafficRoad(bool alongZ, float road) {
     if (uTraffic == 0) return false;
     return alongZ ? road == 0.0 : (road == 0.0 || road == 160.0);
 }
+
+float smin(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+    return mix(b, a, h) - k * h * (1.0 - h);
+}
+
+float smax(float a, float b, float k) { return -smin(-a, -b, k); }
+
+float sdRBox(vec3 p, vec3 b, float r) {
+    vec3 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+}
+
+// side profile of the cabin, z then y
+const vec2 CAB[4] = vec2[4](vec2(-1.55, 0.97), vec2(1.02, 0.97), vec2(0.22, 1.47), vec2(-1.12, 1.47));
+
+float cabHalf(float y) { return 0.80 - 0.13 * clamp((y - 0.97) / 0.5, 0.0, 1.0); }
+
+float carCab(vec3 p) {
+    float d = -1e9;
+    for (int i = 0; i < 4; i++) {
+        vec2 a = CAB[i], b = CAB[(i + 1) % 4];
+        vec2 e = normalize(b - a);
+        d = i == 0 ? dot(p.zy - a, vec2(e.y, -e.x)) : smax(d, dot(p.zy - a, vec2(e.y, -e.x)), 0.06);
+    }
+    return smax(d, abs(p.x) - cabHalf(p.y), 0.06);
+}
+
+float carBody(vec3 p) {
+    float d = sdRBox(p - vec3(0.0, 0.66, 0.0), vec3(0.9, 0.33, 2.25), 0.16);
+    // bonnet and boot slope down at the ends
+    d = smax(d, dot(p - vec3(0.0, 0.93, 1.75), normalize(vec3(0.0, 1.0, 0.32))), 0.12);
+    d = smax(d, dot(p - vec3(0.0, 0.95, -1.95), normalize(vec3(0.0, 1.0, -0.25))), 0.1);
+    // wheel arches, only cut the outer skin
+    vec2 wz = vec2(0.34, p.z > 0.0 ? 1.42 : -1.42);
+    float arch = max(length(p.yz - wz) - 0.42, 0.52 - abs(p.x));
+    d = smax(d, -arch, 0.03);
+    return smin(d, carCab(p), 0.07);
+}
+
+float carTyre(vec3 p) {
+    vec2 wz = vec2(0.34, p.z > 0.0 ? 1.42 : -1.42);
+    vec2 w = vec2(length(p.yz - wz) - 0.25, abs(abs(p.x) - 0.76) - 0.03);
+    return length(max(w, 0.0)) + min(max(w.x, w.y), 0.0) - 0.09;
+}
+
+float carSdf(vec3 p) { return min(carBody(p), carTyre(p)); }
 
 // car or bus, x across y up z forward
 bool vehicle(vec3 o, vec3 d, bool bus, inout float best, out vec3 bn, out int part) {
@@ -256,17 +345,28 @@ bool vehicle(vec3 o, vec3 d, bool bus, inout float best, out vec3 bn, out int pa
         }
         return hit;
     }
-    if (box(o, d, vec3(-0.9, 0.32, -2.25), vec3(0.9, 1.12, 2.25), t, n) && t < best) {
-        best = t; bn = n; part = 0; hit = true;
-    }
-    if (box(o, d, vec3(-0.82, 1.12, -1.45), vec3(0.82, 1.68, 0.95), t, n) && t < best) {
-        best = t; bn = n; part = 1; hit = true;
-    }
-    for (int w = 0; w < 4; w++) {
-        vec3 wc = vec3((w & 1) == 0 ? 0.78 : -0.78, 0.34, (w & 2) == 0 ? 1.45 : -1.45);
-        if (wheel(o, d, wc, 0.34, 0.13, t, n) && t < best) {
-            best = t; bn = n; part = 2; hit = true;
+    // car is a distance field, march it inside its bounding box
+    vec3 inv = 1.0 / d;
+    vec3 ta = (vec3(-0.96, 0.0, -2.32) - o) * inv, tb = (vec3(0.96, 1.52, 2.32) - o) * inv;
+    vec3 tn = min(ta, tb), tf = max(ta, tb);
+    float t0 = max(max(tn.x, tn.y), max(tn.z, 0.0)), t1 = min(min(tf.x, tf.y), tf.z);
+    if (t0 >= t1 || t0 >= best) return hit;
+    float L = length(d);
+    vec3 dn = d / L;
+    float sd = t0 * L, se = min(t1, best) * L;
+    for (int k = 0; k < 64; k++) {
+        vec3 q = o + dn * sd;
+        float dd = carSdf(q);
+        if (dd < 0.002) {
+            vec2 e = vec2(0.002, -0.002);
+            bn = normalize(e.xyy * carSdf(q + e.xyy) + e.yyx * carSdf(q + e.yyx) + e.yxy * carSdf(q + e.yxy) + e.xxx * carSdf(q + e.xxx));
+            best = sd / L;
+            part = carTyre(q) < carBody(q) ? 2 : 0;
+            hit = true;
+            break;
         }
+        sd += dd;
+        if (sd > se) break;
     }
     return hit;
 }
@@ -356,22 +456,24 @@ void testCars(ivec2 c, vec2 o, vec3 ro, vec3 rd, inout Hit h) {
         float edge = (i & 2) == 0 ? 3.2 : CELL - 3.2;
         float s = (i & 1) == 0 ? 12.0 : 27.0;
         vec3 ctr = alongZ ? vec3(o.x + edge, 0.0, o.y + s) : vec3(o.x + s, 0.0, o.y + edge);
-        vec3 hb = alongZ ? vec3(0.9, 0.0, 2.25) : vec3(2.25, 0.0, 0.9);
-        vec3 hc = alongZ ? vec3(0.82, 0.0, 1.2) : vec3(1.2, 0.0, 0.82);
-        vec3 back = alongZ ? vec3(0.0, 0.0, -0.25) : vec3(-0.25, 0.0, 0.0);
-        if (box(ro, rd, ctr + vec3(-hb.x, 0.32, -hb.z), ctr + vec3(hb.x, 1.12, hb.z), t, n) && t < h.t) take(h, t, n, PAINT, c, i);
-        if (box(ro, rd, ctr + back + vec3(-hc.x, 1.12, -hc.z), ctr + back + vec3(hc.x, 1.68, hc.z), t, n) && t < h.t) take(h, t, n, n.y > 0.5 ? PAINT : CARGLASS, c, i);
-        vec3 ax = alongZ ? vec3(0.78, 0.0, 0.0) : vec3(0.0, 0.0, 0.78);
-        vec3 ln = alongZ ? vec3(0.0, 0.0, 1.45) : vec3(1.45, 0.0, 0.0);
-        for (int w = 0; w < 4; w++) {
-            vec3 wc = ctr + vec3(0.0, 0.34, 0.0) + ax * ((w & 1) == 0 ? 1.0 : -1.0) + ln * ((w & 2) == 0 ? 1.0 : -1.0);
-            bool hitW = alongZ ? wheel(ro, rd, wc, 0.34, 0.13, t, n) : wheel(ro.zyx, rd.zyx, wc.zyx, 0.34, 0.13, t, n);
-            if (hitW && t < h.t) {
-                // grey hub in the middle of the flat face
-                vec3 wp = ro + rd * t - wc;
-                bool hub = abs(alongZ ? n.x : n.x) > 0.5 && length(alongZ ? wp.yz : wp.yx) < 0.2;
-                take(h, t, alongZ ? n : n.zyx, METAL, c, hub ? 98 : 99);
-            }
+        vec3 lo = ro - ctr, ld = rd;
+        if (!alongZ) {
+            lo = lo.zyx;
+            ld = ld.zyx;
+        }
+        bool flip = hash2(c, uint(60 + i)) < 0.5;
+        if (flip) {
+            lo.xz = -lo.xz;
+            ld.xz = -ld.xz;
+        }
+        float best = h.t;
+        vec3 bn;
+        int part;
+        if (vehicle(lo, ld, false, best, bn, part)) {
+            if (flip) bn.xz = -bn.xz;
+            vec3 nw = alongZ ? bn : bn.zyx;
+            take(h, best, nw, MOVER, ivec2(c.x * 8 + i, c.y), part);
+            h.lp = lo + ld * best;
         }
     }
 }
@@ -403,13 +505,13 @@ void testCell(ivec2 c, vec3 ro, vec3 rd, float enter, float leave, inout Hit h) 
             vec3 crown = vec3(lp.x, 6.2 * s, lp.y);
             vec3 k1 = crown + vec3(1.5, -0.7, 1.0) * s;
             vec3 k2 = crown + vec3(-1.3, -0.9, -1.2) * s;
-            if (ball(ro, rd, crown, 3.0 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - crown), LEAF, c, 0);
-            if (ball(ro, rd, k1, 2.3 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k1), LEAF, c, 0);
-            if (ball(ro, rd, k2, 2.2 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k2), LEAF, c, 0);
+            if (leaves(ro, rd, crown, 3.0 * s * 1.12, h.t, t, n) && t < h.t) take(h, t, n, LEAF, c, 0);
+            if (leaves(ro, rd, k1, 2.3 * s * 1.12, h.t, t, n) && t < h.t) take(h, t, n, LEAF, c, 0);
+            if (leaves(ro, rd, k2, 2.2 * s * 1.12, h.t, t, n) && t < h.t) take(h, t, n, LEAF, c, 0);
             vec3 k3 = crown + vec3(-0.6, 1.3, 1.4) * s;
             vec3 k4 = crown + vec3(1.2, 0.9, -1.5) * s;
-            if (ball(ro, rd, k3, 1.9 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k3), LEAF, c, 0);
-            if (ball(ro, rd, k4, 1.8 * s, t) && t < h.t) take(h, t, normalize(ro + rd * t - k4), LEAF, c, 0);
+            if (leaves(ro, rd, k3, 1.9 * s * 1.12, h.t, t, n) && t < h.t) take(h, t, n, LEAF, c, 0);
+            if (leaves(ro, rd, k4, 1.8 * s * 1.12, h.t, t, n) && t < h.t) take(h, t, n, LEAF, c, 0);
             if (cyl(ro, rd, lp, 0.32 * s, 0.0, 5.5 * s, t, n) && t < h.t) take(h, t, n, BARK, c, 0);
         }
     }
@@ -494,6 +596,7 @@ struct Surf {
     bool rel;
     float drefl;
     bool rhit;
+    bool coat;
     vec3 rrgb;
     float rirr;
     float rsun;
@@ -616,8 +719,25 @@ void shopMat(float u, float y, ivec2 c, int face, inout Surf s) {
         return;
     }
     if (y > 3.35) {
-        s.rgb = signs[int(hash2(c, uint(50 + face)) * 5.0)];
-        s.irr = 0.6;
+        // stone fascia, each shop gets its own sign board (or none)
+        s.rgb = vec3(0.30, 0.29, 0.27) * (0.85 + 0.25 * fbm(vec2(u, y) * 2.0, 3));
+        s.irr = 0.5;
+        float bay = floor(u / 7.2);
+        float bu = fract(u / 7.2) * 7.2;
+        ivec2 bid = c * 64 + ivec2(int(bay), face);
+        if (hash2(bid, 51u) < 0.7 && bu > 0.4 && bu < 6.8 && y > 3.5 && y < 4.25) {
+            s.rgb = signs[int(hash2(bid, 52u) * 5.0)];
+            s.irr = 0.6;
+            // fake lettering: little 3x5 blocks per character, reads as text from the street
+            float tw = 0.36 * (3.0 + floor(hash2(bid, 53u) * 6.0));
+            float x0 = 3.6 - tw * 0.5;
+            if (bu > x0 && bu < x0 + tw && y > 3.7 && y < 4.05) {
+                float cx = (bu - x0) / 0.36;
+                vec2 g = vec2(fract(cx) * 4.0, (y - 3.7) / 0.35 * 5.0);
+                ivec2 gi = ivec2(floor(g));
+                if (gi.x < 3 && h3(ivec3(gi, int(floor(cx)) + bid.x * 17 + bid.y * 131)) < 0.62) s.rgb = vec3(0.86, 0.84, 0.78);
+            }
+        }
         return;
     }
     float mull = abs(fract(u / 2.4 + 0.5) - 0.5) * 2.4;
@@ -771,7 +891,8 @@ void groundMat(vec3 p, inout Surf s) {
         }
         return;
     }
-    s.rgb = vec3(0.095, 0.09, 0.085) * (0.72 + 0.5 * n1) * (0.9 + 0.2 * fbm(p.xz * 0.07, 3));
+    float grit = h3(ivec3(ivec2(floor(p.xz * 45.0)), 7)) * 0.5 + h3(ivec3(ivec2(floor(p.xz * 13.0)), 3)) * 0.5;
+    s.rgb = vec3(0.15, 0.145, 0.14) * (0.78 + 0.36 * n1) * (0.9 + 0.2 * fbm(p.xz * 0.07, 3)) * (0.88 + 0.24 * grit);
     s.uvr = 0.05;
     s.irr = 0.10;
     float dx = min(l.x, CELL - l.x);
@@ -830,7 +951,7 @@ void moverGlass(inout Surf s) {
 
 // q is the hit point on the car itself
 void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
-    vec3 cols[6] = vec3[6](vec3(0.72, 0.72, 0.70), vec3(0.03, 0.03, 0.035), vec3(0.45, 0.46, 0.48), vec3(0.55, 0.04, 0.03), vec3(0.06, 0.13, 0.42), vec3(0.85, 0.60, 0.04));
+    vec3 cols[6] = vec3[6](vec3(0.70, 0.70, 0.69), vec3(0.025, 0.025, 0.028), vec3(0.42, 0.43, 0.45), vec3(0.36, 0.03, 0.03), vec3(0.04, 0.07, 0.20), vec3(0.16, 0.17, 0.18));
     s.uvr = 0.05;
     s.irr = 0.5;
     s.spec = 0.12;
@@ -840,10 +961,16 @@ void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
         s.rgb = vec3(0.03);
         s.irr = 0.3;
         s.spec = 0.0;
-        // hub caps, otherwise its just black pucks
-        vec2 wc = bus ? vec2(0.5, q.z > 0.0 ? 4.0 : -3.6) : vec2(0.34, q.z > 0.0 ? 1.45 : -1.45);
-        float face = bus ? 0.96 : 0.91;
-        if (abs(abs(q.x) - face) < 0.01 && length(q.yz - wc) < (bus ? 0.28 : 0.2)) {
+        // alloy rims with spokes, otherwise its just black pucks
+        vec2 wc = bus ? vec2(0.5, q.z > 0.0 ? 4.0 : -3.6) : vec2(0.34, q.z > 0.0 ? 1.42 : -1.42);
+        vec2 rq = q.yz - wc;
+        float rr = length(rq);
+        if (!bus && abs(q.x) > 0.83 && rr < 0.22) {
+            float a = atan(rq.y, rq.x);
+            bool hole = rr > 0.07 && rr < 0.19 && abs(fract(a * 5.0 / 6.2831853) - 0.5) < 0.3;
+            s.rgb = hole ? vec3(0.02) : vec3(0.48, 0.49, 0.5);
+            s.spec = hole ? 0.0 : 0.1;
+        } else if (bus && abs(abs(q.x) - 0.96) < 0.01 && rr < 0.28) {
             s.rgb = vec3(0.30, 0.31, 0.32);
             s.spec = 0.05;
         }
@@ -886,19 +1013,43 @@ void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
         return;
     }
     s.rgb = cols[int(hash2(id, 304u) * 6.0)];
-    if (part == 1) {
-        if (q.y < 1.67) moverGlass(s);
+    s.spec = 0.05;
+    s.coat = true;
+    float ax = abs(q.x);
+    // glass above the belt line, minus the pillars
+    if (q.y > 0.99 && q.y < 1.43) {
+        float hw = cabHalf(q.y);
+        bool sideF = ax > hw - 0.06;
+        float fz = q.z - mix(1.02, 0.22, (q.y - 0.97) / 0.5);
+        float rz = q.z - mix(-1.55, -1.12, (q.y - 0.97) / 0.5);
+        bool pillar = sideF ? (fz > -0.12 || rz < 0.1 || abs(q.z + 0.38) < 0.06) : ax > hw - 0.14;
+        if (!pillar && q.y > 1.02) {
+            moverGlass(s);
+            s.coat = false;
+        }
         return;
     }
-    if (q.y < 0.5) {
-        s.rgb = vec3(0.06);
-        s.spec = 0.02;
-        return;
-    }
-    if (abs(q.z) > 2.24 && q.y > 0.72 && q.y < 0.95 && abs(abs(q.x) - 0.6) < 0.22) {
-        s.rgb = q.z > 0.0 ? vec3(0.9, 0.9, 0.85) : vec3(0.62, 0.015, 0.01);
+    // black plastic bumpers and sills
+    if (q.y < 0.43 || (q.y < 0.52 && abs(q.z) > 2.0)) {
+        s.rgb = vec3(0.035);
         s.spec = 0.0;
+        s.coat = false;
+        if (q.z > 2.1 && ax < 0.3 && q.y > 0.3) s.rgb = vec3(0.7, 0.7, 0.68);  // number plate
+        return;
     }
+    if (abs(q.z) > 2.0 && q.y > 0.66 && q.y < 0.84 && ax > 0.48 && ax < 0.84) {
+        s.rgb = q.z > 0.0 ? vec3(0.85, 0.86, 0.84) : vec3(0.5, 0.02, 0.015);
+        s.spec = 0.25;
+        s.coat = false;
+        return;
+    }
+    if (q.z > 2.1 && ax < 0.42 && q.y > 0.55 && q.y < 0.75) {
+        s.rgb = vec3(0.03);  // grille
+        s.coat = false;
+        return;
+    }
+    // door shut lines
+    if (ax > 0.82 && q.y > 0.48 && (abs(q.z - 0.32) < 0.012 || abs(q.z + 1.02) < 0.012 || abs(q.z + 0.38) < 0.012)) s.rgb *= 0.35;
 }
 
 void towerMat(vec3 p, vec3 n, int mat, int id, inout Surf s) {
@@ -980,6 +1131,7 @@ Surf shade(vec3 ro, vec3 rd) {
     s.rel = false;
     s.drefl = 1.0;
     s.rhit = false;
+    s.coat = false;
     s.rrgb = vec3(0.0);
     s.rirr = 0.0;
     s.rsun = 0.0;
@@ -1007,7 +1159,7 @@ Surf shade(vec3 ro, vec3 rd) {
     float lit = trace(p + n * 0.05, sd, 900.0, tp).mat == SKY ? cloudShadow(p) : 0.0;
     // one ao ray per sample, 16 samples average it out
     float occ = 1.0;
-    if (h.mat != MOVER) {
+    if (length(h.mv) < 1e-5) {
         Hit ah = trace(p + n * 0.05, cosDir(n), 9.0, tp);
         occ = ah.mat == SKY ? 1.0 : (ah.mat == GROUND ? 0.75 : 0.35 + 0.45 * ah.t / 9.0);
     }
@@ -1059,10 +1211,10 @@ Surf shade(vec3 ro, vec3 rd) {
     }
     s.temp = 290.0 + 16.0 * s.sunTerm;
     s.fog = 1.0 - exp(-h.t / 1100.0);
-    if (s.spec >= 0.14) {
-        // glass: more mirror at grazing angles, and it actually reflects the city
+    if (s.spec >= 0.14 || s.coat) {
+        // glass and car paint: more mirror at grazing angles, and it actually reflects the city
         float cv = clamp(-dot(rd, n), 0.0, 1.0);
-        s.spec = s.spec + (0.85 - s.spec) * pow(1.0 - cv, 5.0);
+        s.spec = s.spec + ((s.coat ? 0.6 : 0.85) - s.spec) * pow(1.0 - cv, 5.0);
         if (!s.rel) {
             Hit rh = trace(p + n * 0.05, s.refl, 3000.0, tp);
             if (rh.mat != SKY) {

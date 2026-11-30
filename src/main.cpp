@@ -175,7 +175,7 @@ struct Sim {
     int fx = 31;
     float carBeta = 0.8f;
     bool traffic = true;
-    bool hud = true;
+    int hud = 2;
     float exposure = 1.0f;
     float split = 0.0f;
     float fov = 70.0f;
@@ -296,23 +296,23 @@ static const char* kHudFrag =
     "#version 330\n"
     "uniform sampler2D uTex;\n"
     "uniform vec2 uRes;\n"
-    "uniform vec4 uCards[8];\n"
-    "uniform int uNCards;\n"
-    "uniform float uRad;\n"
+    "uniform float uSh;\n"
     "out vec4 o;\n"
+    "float ink(vec2 uv) {\n"
+    "    vec4 t = texture(uTex, uv);\n"
+    "    return max(t.g, t.b);\n"
+    "}\n"
     "void main() {\n"
-    "    vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);\n"
-    "    float ca = 0.0;\n"
-    "    for (int i = 0; i < uNCards; i++) {\n"
-    "        vec2 h = uCards[i].zw * 0.5;\n"
-    "        vec2 q = abs(p - (uCards[i].xy + h)) - h + uRad;\n"
-    "        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRad;\n"
-    "        ca = max(ca, clamp(0.5 - d, 0.0, 1.0));\n"
-    "    }\n"
-    "    ca *= 0.84;\n"
-    "    vec4 t = texture(uTex, vec2(gl_FragCoord.x / uRes.x, 1.0 - gl_FragCoord.y / uRes.y));\n"
-    "    vec3 c = vec3(0.051, 0.059, 0.063) * ca;\n"
-    "    float a = ca;\n"
+    "    vec2 uv = vec2(gl_FragCoord.x / uRes.x, 1.0 - gl_FragCoord.y / uRes.y);\n"
+    "    vec2 px = 1.0 / uRes;\n"
+    "    vec2 off = vec2(0.5, 0.8) * uSh * px;\n"
+    "    float sh = 0.0;\n"
+    "    for (int y = -2; y <= 2; y++)\n"
+    "        for (int x = -2; x <= 2; x++) sh += ink(uv - off + vec2(x, y) * uSh * 0.45 * px);\n"
+    "    sh = min(sh / 25.0 * 1.6, 1.0) * 0.6;\n"
+    "    vec4 t = texture(uTex, uv);\n"
+    "    vec3 c = vec3(0.0);\n"
+    "    float a = sh;\n"
     "    c = vec3(0.784, 1.0, 0.235) * t.g + c * (1.0 - t.g);\n"
     "    a = t.g + a * (1.0 - t.g);\n"
     "    c = vec3(t.b) + c * (1.0 - t.b);\n"
@@ -333,7 +333,6 @@ struct Hud {
     HFONT big = nullptr, mid = nullptr, label = nullptr, text = nullptr;
     GLuint tex = 0, prog = 0;
     int texW = 0, texH = 0;
-    std::vector<float> cards;
     std::wstring last;
     bool fontsLoaded = false;
 };
@@ -358,10 +357,10 @@ static void hudFonts(Hud& u, int h) {
     for (HFONT f : {u.big, u.mid, u.label, u.text})
         if (f) DeleteObject(f);
     float k = h / 1080.0f;
-    u.big = makeFont((int)(96 * k), FW_EXTRABOLD, L"Big Shoulders Display");
-    u.mid = makeFont((int)(66 * k), FW_BOLD, L"Big Shoulders Display");
-    u.label = makeFont((int)(21 * k), FW_SEMIBOLD, L"Barlow SemiBold");
-    u.text = makeFont((int)(25 * k), FW_SEMIBOLD, L"Barlow SemiBold");
+    u.big = makeFont((int)(74 * k), FW_EXTRABOLD, L"Big Shoulders Display");
+    u.mid = makeFont((int)(50 * k), FW_BOLD, L"Big Shoulders Display");
+    u.label = makeFont((int)(19 * k), FW_SEMIBOLD, L"Barlow SemiBold");
+    u.text = makeFont((int)(22 * k), FW_SEMIBOLD, L"Barlow SemiBold");
     u.fontH = h;
 }
 
@@ -411,65 +410,26 @@ static std::wstring wfmt(const wchar_t* f, ...) {
 static float gammaOf(const Sim& s);
 static V3 betaOf(const Sim& s);
 
+// hud levels: 0 off, 1 just the speed, 2 speed + both clocks
+// no boxes, just text w a shadow. the boxes looked mid fr
 static void hudLayout(Hud& u, const Sim& s, int w, int h, std::vector<HudText>& t) {
     float k = h / 1080.0f;
-    u.cards.clear();
-    auto card = [&](float x, float y, float cw, float ch) {
-        u.cards.insert(u.cards.end(), {x * k, y * k, cw * k, ch * k});
-    };
     float W = w / k;
-    int tr = (int)lroundf(2.5f * k);
-    V3 b = betaOf(s);
-    float bl = len(b);
-    float g = 1.0f / sqrtf(std::max(1.0f - bl * bl, 1e-8f));
+    int tr = (int)lroundf(2.0f * k);
+    float bl = len(betaOf(s));
+    bool split = s.split > 0.0f && s.split < 1.0f;
 
     // y is the baseline not the top, learned that the hard way
-    // speed
-    card(40, 826, 300, 214);
-    hudPut(t, u.label, 66 * k, 868 * k, kGrey, L"SPEED", 0, tr);
-    hudPut(t, u.big, 62 * k, 972 * k, kLime, bl >= 0.99f ? wfmt(L"%.3fc", bl) : wfmt(L"%.2fc", bl));
-    hudPut(t, u.text, 66 * k, 1012 * k, kWhite, wfmt(L"%.1f m/s", bl * s.c));
-
-    // clocks
-    card(356, 826, 470, 214);
-    hudPut(t, u.label, 382 * k, 868 * k, kGrey, L"YOUR WATCH", 0, tr);
-    hudPut(t, u.mid, 380 * k, 950 * k, kWhite, wfmt(L"%.1f s", s.tau));
-    hudPut(t, u.label, 606 * k, 868 * k, kGrey, L"CITY CLOCKS", 0, tr);
-    hudPut(t, u.mid, 604 * k, 950 * k, kWhite, wfmt(L"%.1f s", s.world));
-    hudPut(t, u.text, 382 * k, 1012 * k, kLime,
-           g < 1.005f ? std::wstring(L"Your time runs at the city's pace")
-                      : wfmt(L"Your time runs %.2fx slower", g));
-
-    // effects
-    const wchar_t* names[5] = {L"ABERRATION", L"DOPPLER COLOUR", L"BRIGHTNESS", L"LIGHT DELAY", L"LENGTH CONTRACTION"};
-    bool split = s.split > 0.0f && s.split < 1.0f;
-    if (!split) card(40, 40, 384, 256);
-    if (!split) hudPut(t, u.label, 66 * k, 82 * k, kGrey, L"EFFECTS", 0, tr);
-    for (int i = 0; i < 5 && !split; i++) {
-        bool on = (s.fx >> i) & 1;
-        hudPut(t, u.text, 66 * k, (124 + 38 * i) * k, on ? kLime : kGrey, std::wstring(names[i]) + (on ? L"" : L"  OFF"), 0,
-               (int)lroundf(1.0f * k));
+    if (!split) hudPut(t, u.big, 54 * k, 1030 * k, kLime, bl >= 0.99f ? wfmt(L"%.3fc", bl) : wfmt(L"%.2fc", bl));
+    if (s.hud >= 2) {
+        hudPut(t, u.label, 252 * k, 984 * k, kGrey, L"YOUR WATCH", 0, tr);
+        hudPut(t, u.mid, 250 * k, 1030 * k, kWhite, wfmt(L"%.1f s", s.tau));
+        hudPut(t, u.label, 432 * k, 984 * k, kGrey, L"CITY CLOCKS", 0, tr);
+        hudPut(t, u.mid, 430 * k, 1030 * k, kWhite, wfmt(L"%.1f s", s.world));
     }
-
-    // light and traffic
-    float rw = 270;
-    float rx = W - 40 - rw;
-    card(rx, 40, rw, s.traffic ? 244 : 134);
-    hudPut(t, u.label, (rx + 26) * k, 82 * k, kGrey, L"LIGHT SPEED", 0, tr);
-    hudPut(t, u.mid, (rx + 24) * k, 152 * k, kWhite, wfmt(L"%.1f m/s", s.c));
-    if (s.traffic) {
-        hudPut(t, u.label, (rx + 26) * k, 192 * k, kGrey, L"TRAFFIC", 0, tr);
-        hudPut(t, u.mid, (rx + 24) * k, 262 * k, kWhite, wfmt(L"%.2fc", s.carBeta));
-    }
-
-    // split view labels
-    if (s.split > 0.0f && s.split < 1.0f) {
-        float xl = s.split * W * 0.5f;
-        float xr = (s.split * W + W) * 0.5f;
-        card(xl - 110, 40, 220, 56);
-        card(xr - 130, 40, 260, 56);
-        hudPut(t, u.text, xl * k, 77 * k, kWhite, L"NEWTON", 1, tr);
-        hudPut(t, u.text, xr * k, 77 * k, kLime, L"RELATIVITY", 1, tr);
+    if (split) {
+        hudPut(t, u.text, s.split * W * 0.5f * k, 72 * k, kWhite, L"NEWTON", 1, tr);
+        hudPut(t, u.text, (s.split * W + W) * 0.5f * k, 72 * k, kLime, L"RELATIVITY", 1, tr);
     }
 }
 
@@ -503,8 +463,10 @@ static void hudDraw(const Sim& s, int w, int h) {
             TextOutW(u.dc, x.x, x.y, x.s.c_str(), (int)x.s.size());
         }
         GdiFlush();
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
         if (u.texW != w || u.texH != h) {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, u.bits);
             u.texW = w;
@@ -517,10 +479,7 @@ static void hudDraw(const Sim& s, int w, int h) {
     glViewport(0, 0, w, h);
     glUseProgram(u.prog);
     glUniform2f(glGetUniformLocation(u.prog, "uRes"), (float)w, (float)h);
-    int n = (int)u.cards.size() / 4;
-    glUniform4fv(glGetUniformLocation(u.prog, "uCards"), n, u.cards.data());
-    glUniform1i(glGetUniformLocation(u.prog, "uNCards"), n);
-    glUniform1f(glGetUniformLocation(u.prog, "uRad"), 10.0f * h / 1080.0f);
+    glUniform1f(glGetUniformLocation(u.prog, "uSh"), 3.0f * h / 1080.0f);
     glUniform1i(glGetUniformLocation(u.prog, "uTex"), 0);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -838,7 +797,7 @@ static int renderPath(GLuint prog, Sim s, const std::string& pathFile, const std
         s.c = pathValue(keys, "c", tau, 6.0f);
         s.exposure = pathValue(keys, "exp", tau, 1.0f);
         s.fx = (int)pathValue(keys, "fx", tau, 31.0f, true);
-        s.hud = pathValue(keys, "hud", tau, 1.0f, true) != 0.0f;
+        s.hud = (int)lroundf(pathValue(keys, "hud", tau, 1.0f, true));
         s.traffic = pathValue(keys, "traffic", tau, 1.0f, true) != 0.0f;
         float beta = std::max(0.0f, std::min(pathValue(keys, "beta", tau, 0.0f), 0.9999f));
         bool hasMove = false;
@@ -932,7 +891,7 @@ static void onKey(HWND hw, WPARAM k) {
     case '5': s.fx ^= 16; break;
     case '0': s.fx = s.fx ? 0 : 31; break;
     case 'T': s.traffic = !s.traffic; break;
-    case 'H': s.hud = !s.hud; break;
+    case 'H': s.hud = (s.hud + 1) % 3; break;
     case 'N': s.carBeta = std::max(0.0f, s.carBeta - 0.05f); break;
     case 'M': s.carBeta = std::min(0.99f, s.carBeta + 0.05f); break;
     case 'V': s.split = s.split > 0.0f ? 0.0f : 0.5f; break;
@@ -1080,7 +1039,7 @@ int main(int argc, char** argv) {
         printf("--path needs --video out.mp4 and/or --frames folder\n");
         return 1;
     }
-    s.hud = hudArg < 0 ? !shotMode : hudArg != 0;
+    s.hud = hudArg < 0 ? (shotMode ? 0 : 2) : hudArg;
     if (shotMode && s.useShotBeta) {
         V3 f, r, u;
         basis(s, f, r, u);
