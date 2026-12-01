@@ -41,6 +41,19 @@ uniform sampler2D uClassTex;  // measured reflectance per material class, 0.3-16
 uniform sampler3D uSpecTex;   // rgb -> sigmoid spectrum coefficients
 uniform sampler2DArray uAlbTex;  // poly haven photo scans (cc0), see textures/
 uniform sampler2DArray uNrmTex;
+// test street: sketchfab models as triangles (assets/bake_street.py, src/mesh.h)
+uniform int uMesh;
+uniform samplerBuffer uBlas;    // per-model bvh nodes, 2 texels each
+uniform samplerBuffer uTlas;    // bvh over the placed copies
+uniform samplerBuffer uTriPos;  // v0 + matid, e1 + cutout flag, e2
+uniform samplerBuffer uTriAtt;  // normals and uvs
+uniform samplerBuffer uInst;    // world -> model rows, bvh root
+uniform samplerBuffer uMat;     // colour, texture layers, class, spec
+uniform sampler2DArray uMeshAlb;
+uniform sampler2DArray uMeshNrm;
+uniform float uAirmass;
+uniform int uProf;  // profiling: 1 no mesh in bounce rays, 2 shadows, 4 reflections, 8 primary
+int gRayKind = 8;  // 0 = old look, no air between us and the sun
 
 const float CELL = 40.0;
 const float LOT0 = 8.0;
@@ -63,6 +76,7 @@ const int SHAFT = 9;
 const int POD = 10;
 const int MAST = 11;
 const int MOVER = 12;
+const int MESH = 13;
 
 // lanes  along z or x, offset, which way it drives
 // cross streets run half a gap behind so nobody crashes at junctions lol
@@ -308,6 +322,179 @@ bool leaves(vec3 ro, vec3 rd, vec3 c, float r, float tmax, out float t, out vec3
     return false;
 }
 
+// the test street: no procedural buildings or cross streets here, the meshes take over
+bool inStreet(vec2 xz) { return uMesh == 1 && xz.x > -80.0 && xz.x < 80.0 && xz.y > -80.0 && xz.y < 360.0; }
+
+bool gAny = false;  // shadow rays: any hit will do
+// haze distance: the old city keeps its 1.1 km, the test street gets a clear evening (~15 km visibility)
+#define FOGD (uMesh == 1 ? 4000.0 : 1100.0)
+
+float slab(vec3 lo, vec3 hi, vec3 o, vec3 inv, float tmax) {
+    vec3 a = (lo - o) * inv, b = (hi - o) * inv;
+    vec3 n = min(a, b), f = max(a, b);
+    float t0 = max(max(n.x, n.y), max(n.z, 0.0));
+    float t1 = min(min(f.x, f.y), min(f.z, tmax));
+    return t0 <= t1 ? t0 : 1e30;
+}
+
+vec2 triUv(int tri, float u, float v) {
+    vec4 a0 = texelFetch(uTriAtt, tri * 4), a1 = texelFetch(uTriAtt, tri * 4 + 1);
+    vec4 a2 = texelFetch(uTriAtt, tri * 4 + 2), a3 = texelFetch(uTriAtt, tri * 4 + 3);
+    return vec2(a0.w, a1.w) * (1.0 - u - v) + vec2(a2.w, a3.x) * u + a3.yz * v;
+}
+
+// leaves and fences: see-through where the texture's alpha says so
+bool cutHole(int tri, int m, float u, float v) {
+    vec4 c0 = texelFetch(uMat, m * 3), c1 = texelFetch(uMat, m * 3 + 1), c2 = texelFetch(uMat, m * 3 + 2);
+    float al = c0.a;
+    if (c1.x >= 0.0) al *= textureLod(uMeshAlb, vec3(triUv(tri, u, v), c1.x), 1.0).a;
+    return al < c2.z;
+}
+
+void leafTest(int first, int cnt, vec3 o, vec3 d, vec3 rd, int inst, vec4 r0, vec4 r1, vec4 r2, inout Hit h, inout bool found) {
+    for (int i = 0; i < cnt; i++) {
+        int tri = first + i;
+        vec4 p0 = texelFetch(uTriPos, tri * 3), e1 = texelFetch(uTriPos, tri * 3 + 1), e2 = texelFetch(uTriPos, tri * 3 + 2);
+        vec3 pv = cross(d, e2.xyz);
+        float det = dot(e1.xyz, pv);
+        if (abs(det) < 1e-14) continue;
+        float id = 1.0 / det;
+        vec3 tv = o - p0.xyz;
+        float u = dot(tv, pv) * id;
+        if (u < 0.0 || u > 1.0) continue;
+        vec3 qv = cross(tv, e1.xyz);
+        float v = dot(d, qv) * id;
+        if (v < 0.0 || u + v > 1.0) continue;
+        float t = dot(e2.xyz, qv) * id;
+        if (t <= 1e-4 || t >= h.t) continue;
+        int m = floatBitsToInt(p0.w);
+        if (e1.w > 0.5 && cutHole(tri, m, u, v)) continue;
+        vec3 gn = normalize(cross(e1.xyz, e2.xyz));
+        gn = normalize(r0.xyz * gn.x + r1.xyz * gn.y + r2.xyz * gn.z);
+        if (dot(gn, rd) > 0.0) gn = -gn;
+        h.t = t;
+        h.mat = MESH;
+        h.id = m;
+        h.cell = ivec2(inst, tri);
+        h.lp = vec3(u, v, 0.0);
+        h.mv = vec3(0.0);
+        h.n = gn;
+        h.nr = gn;
+        found = true;
+        if (gAny) return;
+    }
+}
+
+// one model: nodes hold both children's boxes, leaves get tested straight from the parent
+void blasTrace(int inst, vec3 ro, vec3 rd, inout Hit h, inout bool found) {
+    vec4 r0 = texelFetch(uInst, inst * 4), r1 = texelFetch(uInst, inst * 4 + 1);
+    vec4 r2 = texelFetch(uInst, inst * 4 + 2), r3 = texelFetch(uInst, inst * 4 + 3);
+    vec3 o = vec3(dot(r0.xyz, ro) + r0.w, dot(r1.xyz, ro) + r1.w, dot(r2.xyz, ro) + r2.w);
+    vec3 d = vec3(dot(r0.xyz, rd), dot(r1.xyz, rd), dot(r2.xyz, rd));
+    vec3 inv = 1.0 / mix(d, vec3(1e-9), lessThan(abs(d), vec3(1e-9)));
+    int stk[32];
+    float std[32];
+    int sp = 0;
+    int node = floatBitsToInt(r3.x);
+    for (int guard = 0; guard < 4096; guard++) {
+        vec4 l0 = texelFetch(uBlas, node * 4), h0 = texelFetch(uBlas, node * 4 + 1);
+        vec4 l1 = texelFetch(uBlas, node * 4 + 2), h1 = texelFetch(uBlas, node * 4 + 3);
+        float d0 = slab(l0.xyz, h0.xyz, o, inv, h.t), d1 = slab(l1.xyz, h1.xyz, o, inv, h.t);
+        int i0 = floatBitsToInt(l0.w), c0 = floatBitsToInt(h0.w), i1 = floatBitsToInt(l1.w), c1 = floatBitsToInt(h1.w);
+        if (d1 < d0) {
+            float tf = d0; d0 = d1; d1 = tf;
+            int ti = i0; i0 = i1; i1 = ti;
+            ti = c0; c0 = c1; c1 = ti;
+        }
+        if (d0 < h.t && c0 > 0) {
+            leafTest(i0, c0, o, d, rd, inst, r0, r1, r2, h, found);
+            if (gAny && found) return;
+            d0 = 1e30;
+        }
+        if (d1 < h.t && c1 > 0) {
+            leafTest(i1, c1, o, d, rd, inst, r0, r1, r2, h, found);
+            if (gAny && found) return;
+            d1 = 1e30;
+        }
+        bool g0 = d0 < h.t && c0 == 0, g1 = d1 < h.t && c1 == 0;
+        if (g0) {
+            if (g1 && sp < 32) {
+                stk[sp] = i1;
+                std[sp] = d1;
+                sp++;
+            }
+            node = i0;
+            continue;
+        }
+        if (g1) {
+            node = i1;
+            continue;
+        }
+        bool got = false;
+        while (sp > 0) {
+            sp--;
+            if (std[sp] < h.t) {
+                node = stk[sp];
+                got = true;
+                break;
+            }
+        }
+        if (!got) return;
+    }
+}
+
+void meshTrace(vec3 ro, vec3 rd, inout Hit h) {
+    vec3 inv = 1.0 / mix(rd, vec3(1e-9), lessThan(abs(rd), vec3(1e-9)));
+    int stk[24];
+    float std[24];
+    int sp = 0;
+    int node = 0;
+    bool found = false;
+    vec4 ra = texelFetch(uTlas, 0), rb = texelFetch(uTlas, 1);
+    if (slab(ra.xyz, rb.xyz, ro, inv, h.t) > 1e29) return;
+    for (int guard = 0; guard < 512; guard++) {
+        vec4 a = texelFetch(uTlas, node * 2), b = texelFetch(uTlas, node * 2 + 1);
+        int cnt = floatBitsToInt(b.w), first = floatBitsToInt(a.w);
+        bool pop = true;
+        if (cnt > 0) {
+            for (int i = 0; i < cnt; i++) {
+                blasTrace(first + i, ro, rd, h, found);
+                if (gAny && found) return;
+            }
+        } else {
+            vec4 a0 = texelFetch(uTlas, first * 2), b0 = texelFetch(uTlas, first * 2 + 1);
+            vec4 a1 = texelFetch(uTlas, first * 2 + 2), b1 = texelFetch(uTlas, first * 2 + 3);
+            float d0 = slab(a0.xyz, b0.xyz, ro, inv, h.t), d1 = slab(a1.xyz, b1.xyz, ro, inv, h.t);
+            int n0 = first, n1 = first + 1;
+            if (d1 < d0) {
+                float tf = d0; d0 = d1; d1 = tf;
+                n0 = first + 1; n1 = first;
+            }
+            if (d0 < 1e29) {
+                if (d1 < 1e29 && sp < 24) {
+                    stk[sp] = n1;
+                    std[sp] = d1;
+                    sp++;
+                }
+                node = n0;
+                pop = false;
+            }
+        }
+        if (pop) {
+            bool got = false;
+            while (sp > 0) {
+                sp--;
+                if (std[sp] < h.t) {
+                    node = stk[sp];
+                    got = true;
+                    break;
+                }
+            }
+            if (!got) return;
+        }
+    }
+}
+
 bool trafficRoad(bool alongZ, float road) {
     if (uTraffic == 0) return false;
     return alongZ ? road == 0.0 : (road == 0.0 || road == 160.0);
@@ -545,6 +732,7 @@ void testCars(ivec2 c, vec2 o, vec3 ro, vec3 rd, inout Hit h) {
 
 void testCell(ivec2 c, vec3 ro, vec3 rd, float enter, float leave, inout Hit h) {
     vec2 o = vec2(c) * CELL;
+    if (inStreet(o + 0.5 * CELL)) return;
     float bh;
     float t;
     vec3 n;
@@ -604,11 +792,13 @@ void testTower(vec3 ro, vec3 rd, inout Hit h) {
 Hit trace(vec3 ro, vec3 rd, float tmax, float t0) {
     Hit h;
     take(h, tmax, vec3(0.0, 1.0, 0.0), SKY, ivec2(0), 0);
+    if ((uProf & 16) != 0 && gRayKind != 8) return h;  // profiling: secondary rays see only sky
     if (rd.y < -1e-6) {
         float tg = -ro.y / rd.y;
         if (tg < h.t) take(h, tg, vec3(0.0, 1.0, 0.0), GROUND, ivec2(0), 0);
     }
     testTower(ro, rd, h);
+    if (uMesh == 1 && (uProf & gRayKind) == 0) meshTrace(ro, rd, h);
     vec2 p = ro.xz / CELL;
     ivec2 c = ivec2(floor(p));
     vec2 d = rd.xz;
@@ -1050,6 +1240,11 @@ void groundMat(vec3 p, inout Surf s) {
     bool b = building(c, bh);
     float n1 = fbm(p.xz * 0.6, 3);
     s.ao = groundAO(p);
+    if (inStreet(p.xz)) {
+        l.y = 20.0;
+        b = true;
+        s.ao = 1.0;  // the bounce rays see the real buildings here
+    }
     if (l.x > 5.0 && l.x < 35.0 && l.y > 5.0 && l.y < 35.0) {
         float edge = min(min(l.x - 5.0, 35.0 - l.x), min(l.y - 5.0, 35.0 - l.y));
         if (edge < 0.25) {
@@ -1283,8 +1478,76 @@ void towerMat(vec3 p, vec3 n, int mat, int id, inout Surf s) {
     }
 }
 
+// spectral class from colour when the model doesnt say
+int autoClass(vec3 c, float kind) {
+    float y = lum(c);
+    if (y > 0.45) return M_WHITE;
+    if (y < 0.03) return M_BLACK;
+    if (kind > 0.5 && kind < 1.5) return M_PAINT;
+    if (c.r > 1.3 * c.g && c.r > 1.6 * c.b) return M_BRICK;
+    if (kind > 2.5 && c.g >= c.r && c.g > c.b) return M_LEAF;
+    return M_CONC;
+}
+
+void meshMat(Hit h, vec3 p, inout Surf s) {
+    int inst = h.cell.x, tri = h.cell.y, m = h.id;
+    float u = h.lp.x, v = h.lp.y, w = 1.0 - u - v;
+    vec4 r0 = texelFetch(uInst, inst * 4), r1 = texelFetch(uInst, inst * 4 + 1), r2 = texelFetch(uInst, inst * 4 + 2);
+    vec4 a0 = texelFetch(uTriAtt, tri * 4), a1 = texelFetch(uTriAtt, tri * 4 + 1);
+    vec4 a2 = texelFetch(uTriAtt, tri * 4 + 2), a3 = texelFetch(uTriAtt, tri * 4 + 3);
+    vec3 e1 = texelFetch(uTriPos, tri * 3 + 1).xyz, e2 = texelFetch(uTriPos, tri * 3 + 2).xyz;
+    vec2 uv0 = vec2(a0.w, a1.w), uv1 = vec2(a2.w, a3.x), uv2 = a3.yz;
+    vec2 uv = uv0 * w + uv1 * u + uv2 * v;
+    vec3 no = a0.xyz * w + a1.xyz * u + a2.xyz * v;
+    vec3 ns = r0.xyz * no.x + r1.xyz * no.y + r2.xyz * no.z;
+    ns = dot(ns, ns) > 1e-12 ? normalize(ns) : gNg;
+    if (dot(ns, gNg) < 0.0) ns = -ns;  // gNg already faces the viewer
+    vec4 c0 = texelFetch(uMat, m * 3), c1 = texelFetch(uMat, m * 3 + 1), c2 = texelFetch(uMat, m * 3 + 2);
+    vec3 base = c0.rgb;
+    // texture detail: texels per metre of this triangle, against the pixel's footprint
+    vec2 d1 = uv1 - uv0, d2 = uv2 - uv0;
+    float uvA = abs(d1.x * d2.y - d1.y * d2.x);
+    float wA = length(cross(e1, e2));
+    float texPerM = sqrt(uvA / max(wA, 1e-12));
+    float foot = gFoot / sqrt(max(abs(dot(gRd, gNg)), 0.15));
+    if (c1.x >= 0.0) base *= textureLod(uMeshAlb, vec3(uv, c1.x), log2(max(foot * texPerM * 1024.0, 1e-6))).rgb;
+    vec3 n = ns;
+    float r = d1.x * d2.y - d1.y * d2.x;
+    if (c1.y >= 0.0 && abs(r) > 1e-14) {
+        vec3 T = (e1 * d2.y - e2 * d1.y) / r;
+        T = r0.xyz * T.x + r1.xyz * T.y + r2.xyz * T.z;
+        T = T - ns * dot(ns, T);
+        if (dot(T, T) > 1e-14) {
+            T = normalize(T);
+            vec3 Bv = (e2 * d1.x - e1 * d2.x) / r;
+            Bv = r0.xyz * Bv.x + r1.xyz * Bv.y + r2.xyz * Bv.z;
+            vec3 B = cross(ns, T) * (dot(cross(ns, T), Bv) < 0.0 ? -1.0 : 1.0);
+            vec3 tn = textureLod(uMeshNrm, vec3(uv, c1.y), log2(max(foot * texPerM * 512.0, 1e-6))).xyz * 2.0 - 1.0;
+            // gltf uvs run top-down, its normal maps are y-up: flip green against the uv bitangent
+            n = normalize(T * tn.x - B * tn.y + ns * max(tn.z, 0.05));
+        }
+    }
+    s.rgb = clamp(base, 0.0, 0.95);
+    s.pn = n;
+    s.spec = c2.x;
+    s.coat = c2.y > 0.5;
+    int cls = int(c1.w);
+    s.mc = cls >= 0 ? cls : autoClass(s.rgb, c2.w);
+    if (c1.z > 1.5) {
+        // glass: keep the frames and tint from the texture, mostly reflection
+        s.mc = M_GLASS;
+        s.rgb *= 0.35;
+        s.spec = max(s.spec, 0.25);
+        s.pn = ns;
+    }
+}
+
 void materialOf(Hit h, vec3 p, inout Surf s) {
     vec3 n = h.n;
+    if (h.mat == MESH) {
+        meshMat(h, p, s);
+        return;
+    }
     if (h.mat == GROUND) groundMat(p, s);
     else if (h.mat == WALL) wallMat(p, n, h.cell, h.t, s);
     else if (h.mat == ROOF) {
@@ -1372,6 +1635,7 @@ Surf shade(vec3 ro, vec3 rd) {
     s.bamb = 0.0;
     s.btemp = 293.0;
     s.bfog = 0.0;
+    gRayKind = 8;
     Hit h = trace(ro, rd, 6000.0, gTime);
     if (h.mat == SKY) {
         clouds(ro, rd, s.cloud, s.cloudLit);
@@ -1397,7 +1661,10 @@ Surf shade(vec3 ro, vec3 rd) {
     // soft shadows: the sun is a bit wide, jitter the shadow ray per sample
     vec3 j = cosDir(uSun);
     vec3 sd = normalize(uSun + (j - uSun * dot(j, uSun)) * 0.006);
+    gAny = true;
+    gRayKind = 2;
     float lit = trace(p + ng * 0.05, sd, 900.0, tp).mat == SKY ? cloudShadow(p) : 0.0;
+    gAny = false;
     // one ao ray per sample, 16 samples average it out
     float occ = 1.0;
     // bounce rays on every other sample only (x2 weight), 8 rays a pixel is plenty after the denoise
@@ -1407,6 +1674,7 @@ Surf shade(vec3 ro, vec3 rd) {
         // one bounce: follow a cosine ray, light whatever it hits with sun + rough sky
         vec3 bd = cosDirN(n, gSample / every, gSamples / every);
         if (dot(bd, ng) < 0.0) bd = reflect(bd, ng);
+        gRayKind = 1;
         Hit bh = trace(p + ng * 0.05, bd, 2500.0, tp);
         s.bw = float(every);
         s.bdir = bd;
@@ -1423,11 +1691,14 @@ Surf shade(vec3 ro, vec3 rd) {
             materialOf(bh, bp, b);
             s.brgb = b.rgb;
             s.bmc = b.mc;
+            gAny = true;
+            gRayKind = 2;
             float bl = trace(bp + bh.n * 0.05, uSun, 600.0, tp).mat == SKY ? 1.0 : 0.0;
+            gAny = false;
             s.bsun = max(dot(bh.n, uSun), 0.0) * bl;
             s.bamb = (0.55 + 0.45 * bh.n.y) * b.ao;
             s.btemp = surfTemp(b.rgb, b.mc, s.bsun);
-            s.bfog = 1.0 - exp(-bh.t / 1100.0);
+            s.bfog = 1.0 - exp(-bh.t / FOGD);
         }
     }
     // cars get lit in their own frame
@@ -1477,7 +1748,7 @@ Surf shade(vec3 ro, vec3 rd) {
         s.drefl = gm * (1.0 + dot(h.mv, s.refl));
     }
     s.temp = surfTemp(s.rgb, s.mc, s.sunTerm);
-    s.fog = 1.0 - exp(-h.t / 1100.0);
+    s.fog = 1.0 - exp(-h.t / FOGD);
     s.nrm = ng;
     s.dist = h.t;
     if (s.spec >= 0.14 || s.coat) {
@@ -1485,6 +1756,7 @@ Surf shade(vec3 ro, vec3 rd) {
         float cv = clamp(-dot(rd, n), 0.0, 1.0);
         s.spec = s.spec + ((s.coat ? 0.6 : 0.85) - s.spec) * pow(1.0 - cv, 5.0);
         if (!s.rel) {
+            gRayKind = 4;
             Hit rh = trace(p + ng * 0.05, s.refl, 3000.0, tp);
             if (rh.mat != SKY) {
                 Surf r = s;
@@ -1498,9 +1770,12 @@ Surf shade(vec3 ro, vec3 rd) {
                 s.rhit = true;
                 s.rrgb = r.rgb;
                 s.rmc = r.mc;
+                gAny = true;
+                gRayKind = 2;
                 s.rsun = max(dot(rh.n, uSun), 0.0) * (trace(rp + rh.n * 0.05, uSun, 600.0, tp).mat == SKY ? 1.0 : 0.0);
+                gAny = false;
                 s.rsky = (0.55 + 0.45 * rh.n.y) * r.ao;
-                s.rfog = 1.0 - exp(-(h.t + rh.t) / 1100.0);
+                s.rfog = 1.0 - exp(-(h.t + rh.t) / FOGD);
             }
         }
     }
@@ -1521,13 +1796,23 @@ float ozone(float um) {
     return smoothstep(0.285, 0.32, um);
 }
 
+// rayleigh (hansen & travis) + a light aerosol load, times the air mass. 1 when uAirmass is 0
+float sunTrans(float um, float m) {
+    if (m <= 0.0) return 1.0;
+    float l2 = 1.0 / (um * um);
+    float tauR = 0.008569 * l2 * l2 * (1.0 + 0.0113 * l2 + 0.00013 * l2 * l2);
+    float tauA = 0.18 * pow(um / 0.55, -1.3);  // city air: aerosol depth ~0.18 at 550 nm
+    return exp(-m * (tauR + tauA));
+}
+float gDisc = 1.0;  // disc vs sky light: the disc goes through the full air mass
+
 float skyRadDisc(float um, float sunB, vec3 dir, bool disc) {
     float sun = SUNK * sunB * ozone(um);
     float up = clamp(dir.y, 0.0, 1.0);
     float ray = pow(0.45 / um, 4.0);
     float cs = dot(dir, uSun);
     float rad = sun * (ray * mix(0.30, 0.15, sqrt(up)) + 0.12 * (1.0 - up) * (1.0 - up) + 1.5 * pow(max(cs, 0.0), 48.0));
-    if (disc && cs > 0.999989) rad += sunB * ozone(um);  // sun is 0.267 deg in radius, cos of that
+    if (disc && cs > 0.999989) rad += sunB * gDisc * ozone(um);  // sun is 0.267 deg in radius, cos of that
     rad += 0.8 * planck(um, 255.0);  // cold sky glows at like 255 k
     return rad;
 }
@@ -1613,8 +1898,12 @@ void prepSpec(inout Surf s) {
 
 float emitted(float um, Surf s) {
     gInd = 0.0;
-    float sunB = planck(um, 5778.0);
-    float sunL = SUNK * sunB * ozone(um);
+    // sky light comes through about half the air the low sun does
+    // (skylight is scattered high up and mostly comes down through ~1-2 air masses, so the zenith stays blue)
+    float trD = sunTrans(um, uAirmass), trS = sunTrans(um, min(uAirmass * 0.3, 2.5));
+    gDisc = trD / trS;
+    float sunB = planck(um, 5778.0) * trS;
+    float sunL = SUNK * planck(um, 5778.0) * trD * ozone(um);
     float skyUp = skyRad(um, sunB, vec3(0.0, 1.0, 0.0));
     if (s.sky) {
         float sk = skyRad(um, sunB, s.dir);
@@ -1627,7 +1916,7 @@ float emitted(float um, Surf s) {
     float groundIn = sunL;
     if (s.rel) {
         float us = um * s.din;
-        sunDirect = SUNK * planck(us, 5778.0) * ozone(us) * s.din * s.din * s.din;
+        sunDirect = SUNK * planck(us, 5778.0) * sunTrans(us, uAirmass) * ozone(us) * s.din * s.din * s.din;
         // sky and ground from the car's view, as a ratio so parked cars look same
         // no sun disc here or the wheels get white dots
         float q = 0.45 / um;
@@ -1639,7 +1928,7 @@ float emitted(float um, Surf s) {
             float D = gDk[k];
             float u2 = um * D;
             float D2 = D * D;
-            float sun2 = SUNK * planck(u2, 5778.0) * ozone(u2) * D2 * D2 * D;
+            float sun2 = SUNK * planck(u2, 5778.0) * sunTrans(u2, uAirmass) * ozone(u2) * D2 * D2 * D;
             if (gA[k] >= 0.0) {
                 float q2 = 0.45 / u2;
                 q2 *= q2;

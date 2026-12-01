@@ -65,7 +65,11 @@ typedef char GLchar;
     X(void, glActiveTexture, GLenum) \
     X(void, glDrawBuffers, GLsizei, const GLenum*) \
     X(void, glGenerateMipmap, GLenum) \
-    X(void, glTexImage3D, GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)
+    X(void, glTexImage3D, GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) \
+    X(void, glGenBuffers, GLsizei, GLuint*) \
+    X(void, glBindBuffer, GLenum, GLuint) \
+    X(void, glBufferData, GLenum, ptrdiff_t, const void*, GLenum) \
+    X(void, glTexBuffer, GLenum, GLenum, GLuint)
 
 #define X(ret, name, ...) typedef ret(APIENTRY* name##_t)(__VA_ARGS__); static name##_t name;
 GL_LIST(X)
@@ -188,6 +192,9 @@ struct Sim {
     int spp = 4;
     V3 shotBeta;
     bool useShotBeta = false;
+    // sun direction; set with --sun, which also turns on the air between us and the sun
+    float sunAz = -2.27f, sunEl = 0.894f;
+    bool atmo = false;
 };
 
 static void basis(const Sim& s, V3& f, V3& r, V3& u) {
@@ -355,11 +362,14 @@ static void loadSpectra() {
     glBindTexture(0x8C1A, 0);
 }
 
+#include "mesh.h"
+
 static void drawPass(GLuint prog, const Sim& s, int w, int h, bool raw, int denoise) {
     V3 f, r, u;
     basis(s, f, r, u);
     V3 b = betaOf(s);
-    V3 sun = norm(v3(-0.5f, 0.78f, -0.42f));  // sun up and to the left
+    // default: sun up and to the left, (-0.5, 0.78, -0.42)
+    V3 sun = s.atmo ? v3(sinf(s.sunAz) * cosf(s.sunEl), sinf(s.sunEl), cosf(s.sunAz) * cosf(s.sunEl)) : norm(v3(-0.5f, 0.78f, -0.42f));
     glViewport(0, 0, w, h);
     glUseProgram(prog);
     if (!gClassTex) loadSpectra();
@@ -402,7 +412,26 @@ static void drawPass(GLuint prog, const Sim& s, int w, int h, bool raw, int deno
     glUniform1f(glGetUniformLocation(prog, "uCarBeta"), s.carBeta);
     glUniform1i(glGetUniformLocation(prog, "uTraffic"), s.traffic ? 1 : 0);
     glUniform1i(glGetUniformLocation(prog, "uDenoise"), denoise);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    // kasten & young air mass for the sun's elevation (only with --sun, without it the sky looks like before)
+    float elDeg = std::max(asinf(std::max(sun.y, -0.05f)) * 57.29578f, -0.9f);
+    float airmass = 1.0f / (sinf(elDeg / 57.29578f) + 0.50572f * powf(elDeg + 6.07995f, -1.6364f));
+    glUniform1f(glGetUniformLocation(prog, "uAirmass"), s.atmo ? airmass : 0.0f);
+    glUniform1i(glGetUniformLocation(prog, "uProf"), getenv("LS_PROF") ? atoi(getenv("LS_PROF")) : 0);
+    bindMesh(prog);
+    if (!gMeshOn) {
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        return;
+    }
+    // the meshes make one frame take seconds; windows resets the gpu after ~2 s per job,
+    // so draw in strips and let each one finish on its own
+    glEnable(0x0C11);  // scissor test
+    int strip = 48;
+    for (int y = 0; y < h; y += strip) {
+        glScissor(0, y, w, std::min(strip, h - y));
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glFinish();
+    }
+    glDisable(0x0C11);
 }
 
 // denoise: the city shader writes tone-mapped colour + direct + bounce light + surface colour + normal/depth,
@@ -1236,6 +1265,7 @@ int main(int argc, char** argv) {
 
     gSpecDir = dir + "\\spectra\\";
     gTexDir = dir + "\\textures\\";
+    gMeshDir = dir + "\\assets\\street\\";
     std::string shotPath, pathFile, videoOut, framesOut;
     int hudArg = -1;
     int shotW = 1920, shotH = 1080;
@@ -1258,6 +1288,8 @@ int main(int argc, char** argv) {
         else if (a == "--split") { s.split = num(1); i++; }
         else if (a == "--fov") { s.fov = num(1); i++; }
         else if (a == "--fixed") s.autoExp = false;
+        else if (a == "--mesh") gMeshOn = true;
+        else if (a == "--sun") { s.sunAz = num(1) * 3.14159265f / 180.0f; s.sunEl = num(2) * 3.14159265f / 180.0f; s.atmo = true; i += 2; }
         else if (a == "--bench") { bench = (int)num(1); i++; }
         else if (a == "--spp") { shotSpp = (int)num(1); i++; }
         else if (a == "--carbeta") { s.carBeta = num(1); i++; }
