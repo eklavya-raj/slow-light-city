@@ -1,7 +1,12 @@
 #version 330
 
 in vec2 vUv;
-out vec4 fragColor;
+layout(location = 0) out vec4 fragColor;
+// for the denoise pass: direct light, bounce light, surface colour, normal and depth
+layout(location = 1) out vec4 oDirect;
+layout(location = 2) out vec4 oInd;
+layout(location = 3) out vec4 oAlb;
+uniform int uDenoise;
 
 uniform vec2 uRes;
 uniform vec3 uCamPos;
@@ -12,6 +17,17 @@ uniform float uTanHalf;
 uniform vec3 uBeta;
 uniform float uC;
 uniform float uTime;
+// camera and city time at the previous frame: the samples spread over a 180 degree shutter (motion blur)
+uniform vec3 uCamPos0;
+uniform vec3 uCamF0;
+uniform vec3 uCamR0;
+uniform vec3 uCamU0;
+uniform float uTime0;
+vec3 gCamPos;
+vec3 gCamF;
+vec3 gCamR;
+vec3 gCamU;
+float gTime;
 uniform int uFx;
 uniform float uExposure;
 uniform vec3 uWhite;
@@ -21,6 +37,10 @@ uniform int uRaw;
 uniform int uSpp;
 uniform float uCarBeta;
 uniform int uTraffic;
+uniform sampler2D uClassTex;  // measured reflectance per material class, 0.3-16 um
+uniform sampler3D uSpecTex;   // rgb -> sigmoid spectrum coefficients
+uniform sampler2DArray uAlbTex;  // poly haven photo scans (cc0), see textures/
+uniform sampler2DArray uNrmTex;
 
 const float CELL = 40.0;
 const float LOT0 = 8.0;
@@ -75,21 +95,35 @@ float noise3(vec3 p) {
 
 uint gSeed;
 int gSample;
+float gInd;  // bounce part of the last emitted() call
 int gSamples;
+float gTurn;
 float rnd() {
     gSeed = pcg(gSeed);
     return float(gSeed & 0xffffffu) / 16777216.0;
 }
 
 // cosine weighted direction round n, for soft light and ao
-// the angle is spread across the pixel's samples so 16 of them cover the circle evenly
-vec3 cosDir(vec3 n) {
-    float r1 = (float(gSample) + rnd()) / float(max(gSamples, 1)), r2 = rnd();
+// sample idx of cnt takes one cell of a grid (angle x radius), so together they cover the disc evenly
+vec3 cosDirN(vec3 n, int idx, int cnt) {
+    int k = int(sqrt(float(max(cnt, 1))));
+    float r1, r2;
+    if (k > 1 && cnt % k == 0) {
+        int ka = cnt / k;
+        // random turn per pixel so the grid doesnt line up between pixels
+        r1 = fract((float(idx % ka) + rnd()) / float(ka) + gTurn);
+        r2 = (float(idx / ka) + rnd()) / float(k);
+    } else {
+        r1 = (float(idx) + rnd()) / float(max(cnt, 1));
+        r2 = rnd();
+    }
     float ph = 6.2831853 * r1, r = sqrt(r2);
     vec3 t = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
     vec3 b = cross(n, t);
     return normalize(t * cos(ph) * r + b * sin(ph) * r + n * sqrt(1.0 - r2));
 }
+
+vec3 cosDir(vec3 n) { return cosDirN(n, gSample, gSamples); }
 
 float hash2(ivec2 c, uint salt) {
     return float(pcg(uint(c.x) * 1973u ^ uint(c.y) * 9277u ^ salt * 26699u) & 0xffffffu) / 16777216.0;
@@ -326,6 +360,23 @@ float carTyre(vec3 p) {
 
 float carSdf(vec3 p) { return min(carBody(p), carTyre(p)); }
 
+// city bus: rounded box with cut wheel arches, 12 m long, 3.2 m tall
+float busBody(vec3 p) {
+    float d = sdRBox(p - vec3(0.0, 1.78, 0.0), vec3(1.05, 1.43, 6.0), 0.22);
+    // wheel arches
+    float a1 = length(vec2(p.y - 0.5, p.z - 4.0)) - 0.62;
+    float a2 = length(vec2(p.y - 0.5, p.z + 3.6)) - 0.62;
+    return smax(d, -min(a1, a2), 0.05);
+}
+
+float busTyre(vec3 p) {
+    float wz = p.z > 0.2 ? 4.0 : -3.6;
+    vec2 w = abs(vec2(length(vec2(p.y - 0.5, p.z - wz)), abs(p.x) - 0.8)) - vec2(0.5, 0.16);
+    return min(max(w.x, w.y), 0.0) + length(max(w, 0.0)) - 0.03;
+}
+
+float busSdf(vec3 p) { return min(busBody(p), busTyre(p)); }
+
 // car or bus, x across y up z forward
 bool vehicle(vec3 o, vec3 d, bool bus, inout float best, out vec3 bn, out int part) {
     bool hit = false;
@@ -334,14 +385,28 @@ bool vehicle(vec3 o, vec3 d, bool bus, inout float best, out vec3 bn, out int pa
     bn = vec3(0.0, 1.0, 0.0);
     part = 0;
     if (bus) {
-        if (box(o, d, vec3(-1.05, 0.35, -6.0), vec3(1.05, 3.2, 6.0), t, n) && t < best) {
-            best = t; bn = n; part = 3; hit = true;
-        }
-        for (int w = 0; w < 4; w++) {
-            vec3 wc = vec3((w & 1) == 0 ? 0.8 : -0.8, 0.5, (w & 2) == 0 ? 4.0 : -3.6);
-            if (wheel(o, d, wc, 0.5, 0.16, t, n) && t < best) {
-                best = t; bn = n; part = 2; hit = true;
+        // same distance-field march as the cars, just a longer box
+        vec3 binv = 1.0 / d;
+        vec3 ba = (vec3(-1.08, 0.0, -6.02) - o) * binv, bb = (vec3(1.08, 3.24, 6.02) - o) * binv;
+        vec3 bnr = min(ba, bb), bfr = max(ba, bb);
+        float b0 = max(max(bnr.x, bnr.y), max(bnr.z, 0.0)), b1 = min(min(bfr.x, bfr.y), bfr.z);
+        if (b0 >= b1 || b0 >= best) return hit;
+        float BL = length(d);
+        vec3 bdn = d / BL;
+        float bs = b0 * BL, be = min(b1, best) * BL;
+        for (int k = 0; k < 96; k++) {
+            vec3 q = o + bdn * bs;
+            float dd = busSdf(q);
+            if (dd < 0.002) {
+                vec2 e = vec2(0.002, -0.002);
+                bn = normalize(e.xyy * busSdf(q + e.xyy) + e.yyx * busSdf(q + e.yyx) + e.yxy * busSdf(q + e.yxy) + e.xxx * busSdf(q + e.xxx));
+                best = bs / BL;
+                part = busTyre(q) < busBody(q) ? 2 : 3;
+                hit = true;
+                break;
             }
+            bs += dd;
+            if (bs > be) break;
         }
         return hit;
     }
@@ -576,8 +641,10 @@ struct Surf {
     bool sky;
     vec3 dir;
     vec3 rgb;
-    float uvr;
-    float irr;
+    int mc;
+    vec3 sc;
+    float kuv;
+    float kir;
     float sunTerm;
     float skyTerm;
     float bounce;
@@ -598,14 +665,96 @@ struct Surf {
     bool rhit;
     bool coat;
     vec3 rrgb;
-    float rirr;
+    int rmc;
+    vec3 rsc;
+    float rkuv;
+    float rkir;
     float rsun;
     float rsky;
     float rfog;
+    vec3 pn;  // shading normal after normal maps
+    vec3 nrm;
+    float dist;
+    // one diffuse bounce: what the cosine-sampled ray from this point saw
+    bool gi;
+    bool bsky;
+    float bw;
+    vec3 bdir;
+    vec3 brgb;
+    int bmc;
+    vec3 bsc;
+    float bk;
+    float bsun;
+    float bamb;
+    float btemp;
+    float bfog;
 };
 
 // light hitting a moving car, 7 dirs round the normal
 // keep these tiny or the gpu cries, bigger arrays cost 5 ms
+// agx keeps mid grey where it is, aces brightened it ~1.5x (so x1.45),
+// but with real bounce light the shade is darker and the meter opens up ~1.8x, so sunlit walls
+// would wash out. 0.85 puts sunlit surfaces back where they were
+const float AGX_GAIN = 0.85;
+
+// material classes, rows of classes.bin (ecostress lab spectra, see spectra/make_spectra.py)
+const int M_CONC = 0;
+const int M_ASPH = 1;
+const int M_BRICK = 2;
+const int M_GLASS = 3;
+const int M_PAINT = 4;
+const int M_BLACK = 5;
+const int M_GRASS = 6;
+const int M_LEAF = 7;
+const int M_METAL = 8;
+const int M_WOOD = 9;
+const int M_WHITE = 10;
+const int NCLS = 11;
+
+// photo texture layers (textures/make_textures.py prints these)
+const int T_ASPH = 0;
+const int T_PAVE = 1;
+const int T_BRICK = 2;
+const int T_PLASTER = 3;
+const int T_CONC = 4;
+const int T_GRASS = 5;
+const int T_BARK = 6;
+const float TEX_Y[7] = float[7](0.0835, 0.1721, 0.1102, 0.2735, 0.5174, 0.2442, 0.1068);
+const float TEX_M[7] = float[7](2.08, 2.00, 1.00, 3.00, 3.00, 2.00, 1.00);
+
+// set before each materialOf(): the ray that hit, and how many metres one pixel covers there
+vec3 gRd = vec3(0.0, 0.0, 1.0);
+vec3 gNg = vec3(0.0, 1.0, 0.0);
+float gFoot = 0.01;
+float gPixAng = 0.001;
+
+// sample a photo layer on a flat surface, filtered for the pixel's footprint (anisotropic at grazing angles)
+// returns linear colour; tangent-space normal goes in nrm (world space, already bent)
+vec3 texSurf(int layer, vec3 p, vec3 n, out vec3 nrm) {
+    vec3 T, B;
+    vec2 uv;
+    if (abs(n.y) > 0.5) {
+        T = vec3(1.0, 0.0, 0.0);
+        B = vec3(0.0, 0.0, -1.0);
+    } else {
+        T = normalize(cross(vec3(0.0, 1.0, 0.0), n));
+        B = vec3(0.0, 1.0, 0.0);
+    }
+    uv = vec2(dot(p, T), dot(p, B)) / TEX_M[layer];
+    float w = gFoot / TEX_M[layer];
+    vec2 v = vec2(dot(gRd, T), dot(gRd, B));
+    float ci = max(abs(dot(gRd, n)), 0.06);
+    vec2 major = length(v) > 1e-4 ? normalize(v) : vec2(1.0, 0.0);
+    vec2 dx = major * w / ci;
+    vec2 dy = vec2(-major.y, major.x) * w;
+    vec3 a = textureGrad(uAlbTex, vec3(uv, float(layer)), dx, dy).rgb;
+    vec3 t = textureGrad(uNrmTex, vec3(uv, float(layer)), dx, dy).rgb * 2.0 - 1.0;
+    nrm = normalize(T * t.x * 0.8 + B * t.y * 0.8 + n * max(t.z, 0.2));
+    return a;
+}
+
+float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
 const int KS = 7;
 float gDk[KS];
 float gA[KS];
@@ -641,7 +790,7 @@ void clouds(vec3 ro, vec3 rd, out float alpha, out float lit) {
     lit = 1.0;
     if (rd.y <= 0.004) return;
     float t = (CLOUD_Y - ro.y) / rd.y;
-    vec2 p = (ro.xz + rd.xz * t) / 1300.0 + vec2(uTime * 0.0015, uTime * 0.0006);
+    vec2 p = (ro.xz + rd.xz * t) / 1300.0 + vec2(gTime * 0.0015, gTime * 0.0006);
     float d = fbm(p, 5);
     float cov = smoothstep(0.50, 0.74, d);
     if (cov <= 0.0) return;
@@ -657,39 +806,60 @@ float cloudShadow(vec3 p) {
     return 1.0 - 0.55 * a;
 }
 
+// station clock, drawn in a 3.1 m radius frame and scaled down by CLOCK_K on the wall
+const float CLOCK_K = 0.8;
 void clockFace(vec2 q, float dist, inout Surf s) {
+    s.pn = gNg;
     // clock shows when its light left the wall
-    float te = uTime - ((fx & 8) != 0 ? dist / uC : 0.0);
+    float te = gTime - ((fx & 8) != 0 ? dist / uC : 0.0);
+    q /= CLOCK_K;
     float r = length(q);
-    vec3 ink = vec3(0.03);
-    s.rgb = vec3(0.92, 0.91, 0.86);
-    s.uvr = 0.3;
-    s.irr = 0.8;
-    s.spec = 0.0;
-    if (r > 3.1) {
-        s.rgb = vec3(0.12, 0.11, 0.10);
+    vec3 ink = vec3(0.045, 0.045, 0.05);
+    // face with a slight falloff to the rim, under glass
+    s.rgb = vec3(0.90, 0.89, 0.85) * (0.97 - 0.06 * smoothstep(1.5, 2.95, r));
+    s.mc = M_WHITE;
+    s.spec = 0.04;
+    s.coat = true;
+    if (r > 2.98) {
+        // brushed metal bezel, a bit rounded
+        float rim = smoothstep(2.98, 3.1, r) * (1.0 - smoothstep(3.25, 3.4, r));
+        s.rgb = vec3(0.30, 0.31, 0.32) * (0.75 + 0.35 * rim);
+        s.mc = M_METAL;
+        s.spec = 0.08;
+        s.coat = false;
         return;
     }
     float a = atan(q.x, q.y);
-    float tick = abs(fract(a / 6.2831853 * 12.0 + 0.5) - 0.5);
-    if (r > 2.55 && r < 2.95 && tick < 0.06) {
+    float h12 = abs(fract(a / 6.2831853 * 12.0 + 0.5) - 0.5) / 12.0 * 6.2831853 * r;  // metres from nearest hour mark
+    float m60 = abs(fract(a / 6.2831853 * 60.0 + 0.5) - 0.5) / 60.0 * 6.2831853 * r;
+    if ((r > 2.2 && r < 2.85 && h12 < 0.09) || (r > 2.62 && r < 2.85 && m60 < 0.025)) {
         s.rgb = ink;
         return;
     }
+    // minute hand, tapered
     float am = 6.2831853 * fract(te / 3600.0);
     vec2 dm = vec2(sin(am), cos(am));
-    if (length(q - dm * clamp(dot(q, dm), 0.0, 2.2)) < 0.16) {
+    float tm = clamp(dot(q, dm), -0.45, 2.55);
+    if (length(q - dm * tm) < mix(0.15, 0.075, clamp(tm / 2.55, 0.0, 1.0))) {
         s.rgb = ink;
         return;
     }
+    // seconds hand with the round end
     float as = 6.2831853 * fract(te / 60.0);
     vec2 ds = vec2(sin(as), cos(as));
-    if (length(q - ds * clamp(dot(q, ds), -0.5, 2.7)) < 0.08) {
-        s.rgb = vec3(0.80, 0.06, 0.04);
-        s.irr = 0.7;
+    float ts = clamp(dot(q, ds), -0.7, 1.85);
+    if (length(q - ds * ts) < 0.045 || length(q - ds * 1.85) < 0.22) {
+        s.rgb = vec3(0.78, 0.07, 0.05);
+        s.mc = M_PAINT;
         return;
     }
-    if (r < 0.22) s.rgb = ink;
+    if (r < 0.14) s.rgb = ink;
+}
+
+// white-ish paint is titanium white, dark is carbon black, the rest is ordinary pigment
+int paintClass(vec3 c) {
+    float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    return y > 0.38 ? M_WHITE : (y < 0.05 ? M_BLACK : M_PAINT);
 }
 
 vec3 wallTone(int k) {
@@ -698,36 +868,37 @@ vec3 wallTone(int k) {
 }
 
 void glassMat(ivec2 win, inout Surf s) {
+    s.pn = gNg;
     float v = hash2(win, 77u);
-    s.uvr = 0.04;
     if (v < 0.22) {
         s.rgb = vec3(0.62, 0.57, 0.48) * (0.8 + v);
-        s.irr = 0.5;
+        s.mc = M_WHITE;  // blinds
         s.spec = 0.03;
     } else {
         s.rgb = vec3(0.05, 0.07, 0.09) * (0.8 + 0.5 * v);
-        s.irr = 0.06;
+        s.mc = M_GLASS;
         s.spec = 0.14;
     }
 }
 
 void shopMat(float u, float y, ivec2 c, int face, inout Surf s) {
+    s.pn = gNg;
     vec3 signs[5] = vec3[5](vec3(0.46, 0.13, 0.10), vec3(0.12, 0.30, 0.31), vec3(0.62, 0.48, 0.16), vec3(0.78, 0.76, 0.70), vec3(0.14, 0.19, 0.36));
     if (y < 0.45) {
         s.rgb = vec3(0.20, 0.19, 0.18);
-        s.irr = 0.35;
+        s.mc = M_CONC;
         return;
     }
     if (y > 3.35) {
         // stone fascia, each shop gets its own sign board (or none)
         s.rgb = vec3(0.30, 0.29, 0.27) * (0.85 + 0.25 * fbm(vec2(u, y) * 2.0, 3));
-        s.irr = 0.5;
+        s.mc = M_CONC;
         float bay = floor(u / 7.2);
         float bu = fract(u / 7.2) * 7.2;
         ivec2 bid = c * 64 + ivec2(int(bay), face);
         if (hash2(bid, 51u) < 0.7 && bu > 0.4 && bu < 6.8 && y > 3.5 && y < 4.25) {
             s.rgb = signs[int(hash2(bid, 52u) * 5.0)];
-            s.irr = 0.6;
+            s.mc = paintClass(s.rgb);
             // fake lettering: little 3x5 blocks per character, reads as text from the street
             float tw = 0.36 * (3.0 + floor(hash2(bid, 53u) * 6.0));
             float x0 = 3.6 - tw * 0.5;
@@ -743,11 +914,11 @@ void shopMat(float u, float y, ivec2 c, int face, inout Surf s) {
     float mull = abs(fract(u / 2.4 + 0.5) - 0.5) * 2.4;
     if (mull < 0.07 || y > 3.2 || y < 0.6) {
         s.rgb = vec3(0.12, 0.12, 0.13);
-        s.irr = 0.3;
+        s.mc = M_METAL;
         return;
     }
     s.rgb = vec3(0.06, 0.07, 0.08);
-    s.irr = 0.06;
+    s.mc = M_GLASS;
     s.spec = 0.18;
 }
 
@@ -765,17 +936,26 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
     float grain = fbm(vec2(u * 0.45 + float(face) * 31.0, y * 0.45) + vec2(c) * 3.7, 4);
     // rain streaks down the walls
     float streak = fbm(vec2(u * 1.7 + float(face) * 13.0, y * 0.06) + vec2(c) * 5.1, 3);
-    s.rgb = base * (0.84 + 0.26 * grain) * (0.86 + 0.2 * streak);
+    vec3 tn;
+    if (style == 1) {
+        // real brick scan, toned to this building's brick
+        vec3 tx = texSurf(T_BRICK, p, n, tn);
+        s.rgb = tx * (lum(base) / TEX_Y[T_BRICK]) * (0.86 + 0.2 * streak);
+    } else {
+        int tl = style == 3 ? T_CONC : T_PLASTER;
+        vec3 tx = texSurf(tl, p, n, tn);
+        s.rgb = base * (lum(tx) / TEX_Y[tl]) * (0.9 + 0.15 * grain) * (0.86 + 0.2 * streak);
+    }
+    s.pn = tn;
     float hb = podium(c, bh);
     bool tower = abs(dot(p - vec3(o.x + 20.0, 0.0, o.y + 20.0), n)) < 10.5;
     float top = tower ? bh : (hb > 0.0 ? hb : bh);
     float half = tower ? 8.3 : 11.3;
-    s.uvr = 0.06;
-    s.irr = 0.50;
+    s.mc = style == 1 ? M_BRICK : M_CONC;
     s.ao = mix(0.55, 1.0, smoothstep(0.0, 2.5, y));
     s.canyon = smoothstep(0.0, 60.0, y);
     vec2 q = vec2(u, y - 10.0);
-    if (bh > 18.0 && length(q) < 3.4) {
+    if (bh > 18.0 && length(q) < 3.4 * CLOCK_K) {
         clockFace(q, dist, s);
         return;
     }
@@ -802,13 +982,12 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
         }
         if (m < 0.05) {
             s.rgb = vec3(0.60, 0.62, 0.64);
-            s.irr = 0.5;
+            s.mc = M_METAL;
             s.spec = 0.05;
             return;
         }
         s.rgb = vec3(0.05, 0.09, 0.11);
-        s.irr = 0.05;
-        s.uvr = 0.04;
+        s.mc = M_GLASS;
         s.spec = 0.34;
         return;
     }
@@ -829,6 +1008,7 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
     float y1 = 0.80;
     if (style == 1 && fy > y1 && fy < y1 + 0.07 && fw > x0 - 0.04 && fw < 1.0 - x0 + 0.04) {
         s.rgb = vec3(0.76, 0.73, 0.66);
+        s.mc = M_CONC;
         return;
     }
     if (fw > x0 && fw < 1.0 - x0 && fy > y0 && fy < y1) {
@@ -836,7 +1016,8 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
         float rimV = min(fy - y0, y1 - fy) * 3.6;
         if (min(rimU, rimV) < 0.09) {
             s.rgb = style == 1 ? vec3(0.80, 0.78, 0.72) : vec3(0.18, 0.18, 0.19);
-            s.irr = 0.45;
+            s.pn = gNg;
+            s.mc = paintClass(s.rgb);
             return;
         }
         glassMat(ivec2(int(floor((u + 12.0) / w)) + c.x * 31 + face * 7, int(floor(fl)) + c.y * 57), s);
@@ -872,29 +1053,41 @@ void groundMat(vec3 p, inout Surf s) {
     if (l.x > 5.0 && l.x < 35.0 && l.y > 5.0 && l.y < 35.0) {
         float edge = min(min(l.x - 5.0, 35.0 - l.x), min(l.y - 5.0, 35.0 - l.y));
         if (edge < 0.25) {
-            s.rgb = vec3(0.60, 0.58, 0.54);
-            s.irr = 0.5;
+            vec3 tn;
+            s.rgb = vec3(0.60, 0.58, 0.54) * lum(texSurf(T_CONC, p, vec3(0.0, 1.0, 0.0), tn)) / TEX_Y[T_CONC];
+            s.pn = tn;
+            s.mc = M_CONC;
             return;
         }
         if (b) {
             float joint = max(step(0.94, fract(l.x / 1.5)), step(0.94, fract(l.y / 1.5)));
-            s.rgb = vec3(0.46, 0.44, 0.41) * (0.85 + 0.25 * n1) * (1.0 - 0.18 * joint);
-            s.uvr = 0.08;
-            s.irr = 0.45;
+            vec3 tn;
+            vec3 tx = texSurf(T_PAVE, p, vec3(0.0, 1.0, 0.0), tn);
+            s.rgb = vec3(0.46, 0.44, 0.41) * lum(tx) / TEX_Y[T_PAVE] * (0.9 + 0.15 * n1) * (1.0 - 0.18 * joint);
+            s.pn = tn;
+            s.mc = M_CONC;
         } else if (edge < 1.8) {
             s.rgb = vec3(0.52, 0.47, 0.39) * (0.85 + 0.3 * n1);
-            s.irr = 0.45;
+            s.mc = M_CONC;
         } else {
-            s.rgb = mix(vec3(0.045, 0.15, 0.03), vec3(0.11, 0.24, 0.05), fbm(p.xz * 0.9, 3));
-            s.uvr = 0.03;
-            s.irr = 0.50;
+            // photo grass, toned to a lawn's real albedo (~0.08)
+            vec3 tn;
+            vec3 tx = texSurf(T_GRASS, p, vec3(0.0, 1.0, 0.0), tn);
+            vec3 lawn = mix(vec3(0.05, 0.13, 0.03), vec3(0.10, 0.19, 0.045), fbm(p.xz * 0.15, 3));
+            s.rgb = lawn * mix(1.0, lum(tx) / TEX_Y[T_GRASS], 0.8);
+            s.pn = tn;
+            s.mc = M_GRASS;
         }
         return;
     }
-    float grit = h3(ivec3(ivec2(floor(p.xz * 45.0)), 7)) * 0.5 + h3(ivec3(ivec2(floor(p.xz * 13.0)), 3)) * 0.5;
-    s.rgb = vec3(0.15, 0.145, 0.14) * (0.78 + 0.36 * n1) * (0.9 + 0.2 * fbm(p.xz * 0.07, 3)) * (0.88 + 0.24 * grit);
-    s.uvr = 0.05;
-    s.irr = 0.10;
+    // photo-scanned asphalt, scaled to weathered asphalt albedo (~0.12)
+    vec3 tn;
+    vec3 tx = texSurf(T_ASPH, p, vec3(0.0, 1.0, 0.0), tn);
+    // the scan is a bit brown, keep its detail but make it the grey of real weathered asphalt
+    float ty = lum(tx);
+    s.rgb = mix(vec3(ty), tx, 0.25) * vec3(0.98, 0.99, 1.0) * (0.12 / TEX_Y[T_ASPH]) * (0.88 + 0.24 * fbm(p.xz * 0.07, 3));
+    s.pn = tn;
+    s.mc = M_ASPH;
     float dx = min(l.x, CELL - l.x);
     float dz = min(l.y, CELL - l.y);
     bool alongZ = dx < 5.0;
@@ -909,22 +1102,24 @@ void groundMat(vec3 p, inout Surf s) {
                  (alongX && !alongZ && dx > 5.6 && dx < 8.6 && dz < 4.4 && fract(p.z / 1.1) < 0.5);
     if (centre) {
         s.rgb = mix(vec3(0.70, 0.60, 0.30) * (0.8 + 0.25 * n1), s.rgb, wear);
-        s.irr = mix(0.6, 0.1, wear);
+        s.pn = mix(vec3(0.0, 1.0, 0.0), s.pn, 0.4);
+        s.mc = wear < 0.22 ? M_WHITE : M_ASPH;
     }
     if (zebra) {
         s.rgb = mix(vec3(0.74, 0.73, 0.69) * (0.8 + 0.25 * n1), s.rgb, wear);
-        s.irr = mix(0.6, 0.1, wear);
+        s.pn = mix(vec3(0.0, 1.0, 0.0), s.pn, 0.4);
+        s.mc = wear < 0.22 ? M_WHITE : M_ASPH;
     }
 }
 
 void paintMat(vec3 p, vec3 n, ivec2 c, int id, inout Surf s) {
     vec3 cols[6] = vec3[6](vec3(0.72, 0.72, 0.70), vec3(0.03, 0.03, 0.035), vec3(0.45, 0.46, 0.48), vec3(0.55, 0.04, 0.03), vec3(0.06, 0.13, 0.42), vec3(0.85, 0.60, 0.04));
     s.rgb = cols[int(hash2(c, uint(60 + id)) * 6.0)];
-    s.uvr = 0.05;
-    s.irr = 0.5;
+    s.mc = paintClass(s.rgb);
     s.spec = 0.12;
     if (p.y < 0.5) {
         s.rgb = vec3(0.06);
+        s.mc = M_BLACK;
         s.spec = 0.02;
         return;
     }
@@ -937,6 +1132,7 @@ void paintMat(vec3 p, vec3 n, ivec2 c, int id, inout Surf s) {
         if (abs(abs(across - edge) - 0.6) < 0.22) {
             bool front = ((id & 2) == 0) == (endAxis > 0.0);
             s.rgb = front ? vec3(0.9, 0.9, 0.85) : vec3(0.62, 0.015, 0.01);
+            s.mc = front ? M_WHITE : M_PAINT;
             s.spec = 0.0;
         }
     }
@@ -944,22 +1140,20 @@ void paintMat(vec3 p, vec3 n, ivec2 c, int id, inout Surf s) {
 
 void moverGlass(inout Surf s) {
     s.rgb = vec3(0.03, 0.04, 0.05);
-    s.irr = 0.05;
-    s.uvr = 0.04;
+    s.mc = M_GLASS;
     s.spec = 0.3;
 }
 
 // q is the hit point on the car itself
 void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
     vec3 cols[6] = vec3[6](vec3(0.70, 0.70, 0.69), vec3(0.025, 0.025, 0.028), vec3(0.42, 0.43, 0.45), vec3(0.36, 0.03, 0.03), vec3(0.04, 0.07, 0.20), vec3(0.16, 0.17, 0.18));
-    s.uvr = 0.05;
-    s.irr = 0.5;
+    s.mc = M_PAINT;
     s.spec = 0.12;
     bool bus = part >= 8;
     part &= 7;
     if (part == 2) {
         s.rgb = vec3(0.03);
-        s.irr = 0.3;
+        s.mc = M_BLACK;
         s.spec = 0.0;
         // alloy rims with spokes, otherwise its just black pucks
         vec2 wc = bus ? vec2(0.5, q.z > 0.0 ? 4.0 : -3.6) : vec2(0.34, q.z > 0.0 ? 1.42 : -1.42);
@@ -969,21 +1163,26 @@ void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
             float a = atan(rq.y, rq.x);
             bool hole = rr > 0.07 && rr < 0.19 && abs(fract(a * 5.0 / 6.2831853) - 0.5) < 0.3;
             s.rgb = hole ? vec3(0.02) : vec3(0.48, 0.49, 0.5);
+            s.mc = hole ? M_BLACK : M_METAL;
             s.spec = hole ? 0.0 : 0.1;
         } else if (bus && abs(abs(q.x) - 0.96) < 0.01 && rr < 0.28) {
             s.rgb = vec3(0.30, 0.31, 0.32);
+            s.mc = M_METAL;
             s.spec = 0.05;
         }
         return;
     }
     if (bus) {
         s.rgb = hash2(id, 303u) < 0.5 ? vec3(0.62, 0.05, 0.04) : vec3(0.05, 0.32, 0.30);
+        s.mc = M_PAINT;
         if (q.y > 3.17) {
             s.rgb = vec3(0.80, 0.80, 0.78);
+            s.mc = M_WHITE;
             return;
         }
         if (q.y < 0.6) {
             s.rgb = vec3(0.06);
+            s.mc = M_BLACK;
             s.spec = 0.02;
             return;
         }
@@ -992,12 +1191,12 @@ void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
         if (front || rear) {
             if (q.y > 0.75 && q.y < 1.0 && abs(abs(q.x) - 0.75) < 0.15) {
                 s.rgb = front ? vec3(0.92, 0.92, 0.86) : vec3(0.62, 0.015, 0.01);
+                s.mc = front ? M_WHITE : M_PAINT;
                 s.spec = 0.0;
                 return;
             }
             if (front && q.y > 2.62 && q.y < 3.0 && abs(q.x) < 0.85) {
                 s.rgb = vec3(0.95, 0.55, 0.05);
-                s.irr = 0.6;
                 s.spec = 0.0;
                 return;
             }
@@ -1006,6 +1205,7 @@ void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
         }
         if (q.y > 1.2 && q.y < 1.34) {
             s.rgb = vec3(0.88, 0.87, 0.82);
+            s.mc = M_WHITE;
             return;
         }
         float m = abs(fract(q.z / 1.6 + 0.5) - 0.5) * 1.6;
@@ -1013,6 +1213,7 @@ void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
         return;
     }
     s.rgb = cols[int(hash2(id, 304u) * 6.0)];
+    s.mc = paintClass(s.rgb);
     s.spec = 0.05;
     s.coat = true;
     float ax = abs(q.x);
@@ -1032,19 +1233,25 @@ void moverMat(vec3 q, ivec2 id, int part, inout Surf s) {
     // black plastic bumpers and sills
     if (q.y < 0.43 || (q.y < 0.52 && abs(q.z) > 2.0)) {
         s.rgb = vec3(0.035);
+        s.mc = M_BLACK;
         s.spec = 0.0;
         s.coat = false;
-        if (q.z > 2.1 && ax < 0.3 && q.y > 0.3) s.rgb = vec3(0.7, 0.7, 0.68);  // number plate
+        if (q.z > 2.1 && ax < 0.3 && q.y > 0.3) {
+            s.rgb = vec3(0.7, 0.7, 0.68);  // number plate
+            s.mc = M_WHITE;
+        }
         return;
     }
     if (abs(q.z) > 2.0 && q.y > 0.66 && q.y < 0.84 && ax > 0.48 && ax < 0.84) {
         s.rgb = q.z > 0.0 ? vec3(0.85, 0.86, 0.84) : vec3(0.5, 0.02, 0.015);
+        s.mc = q.z > 0.0 ? M_WHITE : M_PAINT;
         s.spec = 0.25;
         s.coat = false;
         return;
     }
     if (q.z > 2.1 && ax < 0.42 && q.y > 0.55 && q.y < 0.75) {
         s.rgb = vec3(0.03);  // grille
+        s.mc = M_BLACK;
         s.coat = false;
         return;
     }
@@ -1056,23 +1263,23 @@ void towerMat(vec3 p, vec3 n, int mat, int id, inout Surf s) {
     if (mat == SHAFT) {
         float band = step(0.93, fract(p.y / 18.0));
         s.rgb = vec3(0.80, 0.79, 0.76) * (0.88 + 0.2 * fbm(vec2(atan(n.x, n.z) * 6.0, p.y * 0.3), 3)) * (1.0 - 0.15 * band);
-        s.irr = 0.5;
+        s.mc = M_CONC;
         if (id == 1) s.rgb = vec3(0.45, 0.43, 0.40);
         return;
     }
     if (mat == MAST) {
         s.rgb = fract(p.y / 8.0) < 0.5 ? vec3(0.75, 0.08, 0.05) : vec3(0.88, 0.88, 0.86);
-        s.irr = 0.6;
+        s.mc = paintClass(s.rgb);
         return;
     }
     float y = p.y - (id == 0 ? 168.0 : 212.0);
     if (abs(y) < (id == 0 ? 3.2 : 1.2)) {
         s.rgb = vec3(0.05, 0.08, 0.10);
-        s.irr = 0.05;
+        s.mc = M_GLASS;
         s.spec = 0.3;
     } else {
         s.rgb = vec3(0.86, 0.85, 0.82);
-        s.irr = 0.6;
+        s.mc = M_WHITE;
     }
 }
 
@@ -1081,24 +1288,25 @@ void materialOf(Hit h, vec3 p, inout Surf s) {
     if (h.mat == GROUND) groundMat(p, s);
     else if (h.mat == WALL) wallMat(p, n, h.cell, h.t, s);
     else if (h.mat == ROOF) {
-        s.rgb = vec3(0.30, 0.29, 0.27) * (0.75 + 0.45 * fbm(p.xz * 0.5, 3));
-        s.irr = 0.30;
+        vec3 tn;
+        s.rgb = vec3(0.30, 0.29, 0.27) * (lum(texSurf(T_CONC, p, n, tn)) / TEX_Y[T_CONC]) * (0.8 + 0.35 * fbm(p.xz * 0.5, 3));
+        s.pn = tn;
+        s.mc = M_CONC;
     } else if (h.mat == LEAF) {
         float tree = hash2(h.cell, uint(floor(p.x * 0.07) + floor(p.z * 0.07) * 7.0));
         s.rgb = mix(vec3(0.035, 0.11, 0.022), vec3(0.11, 0.20, 0.035), fbm(p.xz * 1.4 + p.y, 3)) * (0.8 + 0.4 * tree);
-        s.uvr = 0.03;
-        s.irr = 0.55;  // leaves bounce tons of infrared, this is why trees go pink
+        s.mc = M_LEAF;  // leaves bounce tons of infrared, this is why trees go pink
     } else if (h.mat == BARK) {
         s.rgb = vec3(0.16, 0.11, 0.07) * (0.7 + 0.6 * fbm(vec2(atan(n.x, n.z) * 3.0, p.y * 2.0), 3));
-        s.irr = 0.35;
+        s.mc = M_WOOD;
     } else if (h.mat == METAL) {
         s.rgb = h.id == 99 ? vec3(0.03) : vec3(0.17, 0.18, 0.19);
-        s.irr = 0.3;
+        s.mc = h.id == 99 ? M_BLACK : M_METAL;
         s.spec = h.id == 99 ? 0.0 : 0.05;
     } else if (h.mat == PAINT) paintMat(p, n, h.cell, h.id, s);
     else if (h.mat == CARGLASS) {
         s.rgb = vec3(0.03, 0.04, 0.05);
-        s.irr = 0.05;
+        s.mc = M_GLASS;
         s.spec = 0.3;
     } else if (h.mat == MOVER) {
         moverMat(h.lp, h.cell, h.id, s);
@@ -1106,13 +1314,23 @@ void materialOf(Hit h, vec3 p, inout Surf s) {
     } else towerMat(p, n, h.mat, h.id, s);
 }
 
+// surface temperature: 20 C air, plus sun heating by how much it absorbs
+// sunlit asphalt ends up ~48 C, leaves stay near air temp (they sweat)
+float surfTemp(vec3 rgb, int mc, float sunTerm) {
+    float absorb = 1.0 - clamp(dot(rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    float heat = (mc == M_GRASS || mc == M_LEAF) ? 6.0 : (mc == M_METAL ? 15.0 : 40.0);
+    return 293.0 + heat * absorb * sunTerm;
+}
+
 Surf shade(vec3 ro, vec3 rd) {
     Surf s;
     s.sky = true;
     s.dir = rd;
     s.rgb = vec3(0.5);
-    s.uvr = 0.05;
-    s.irr = 0.4;
+    s.mc = M_CONC;
+    s.sc = vec3(0.0);
+    s.kuv = 1.0;
+    s.kir = 1.0;
     s.sunTerm = 0.0;
     s.skyTerm = 0.0;
     s.bounce = 0.0;
@@ -1133,11 +1351,28 @@ Surf shade(vec3 ro, vec3 rd) {
     s.rhit = false;
     s.coat = false;
     s.rrgb = vec3(0.0);
-    s.rirr = 0.0;
+    s.rmc = M_CONC;
+    s.rsc = vec3(0.0);
+    s.rkuv = 1.0;
+    s.rkir = 1.0;
     s.rsun = 0.0;
     s.rsky = 0.0;
     s.rfog = 0.0;
-    Hit h = trace(ro, rd, 6000.0, uTime);
+    s.gi = false;
+    s.bsky = false;
+    s.bw = 0.0;
+    s.nrm = vec3(0.0);
+    s.dist = 0.0;
+    s.bdir = vec3(0.0, 1.0, 0.0);
+    s.brgb = vec3(0.0);
+    s.bmc = M_CONC;
+    s.bsc = vec3(0.0);
+    s.bk = 1.0;
+    s.bsun = 0.0;
+    s.bamb = 0.0;
+    s.btemp = 293.0;
+    s.bfog = 0.0;
+    Hit h = trace(ro, rd, 6000.0, gTime);
     if (h.mat == SKY) {
         clouds(ro, rd, s.cloud, s.cloudLit);
         return s;
@@ -1145,23 +1380,55 @@ Surf shade(vec3 ro, vec3 rd) {
     s.sky = false;
     vec3 p = ro + rd * h.t;
     vec3 n = h.n;
+    vec3 ng = h.n;
+    gRd = rd;
+    gNg = ng;
+    gFoot = h.t * gPixAng;
+    s.pn = ng;
     materialOf(h, p, s);
+    n = s.pn;
     if (h.mat == LEAF) {
         // lumpy leaves, not perfect balls
         vec3 bump = vec3(fbm(p.xz * 1.9 + p.y, 3), fbm(p.yz * 1.9 + 3.1, 3), fbm(p.xy * 1.9 + 7.3, 3)) - 0.5;
         n = normalize(n + bump * 1.3);
         s.ao *= mix(0.45, 1.0, clamp(h.n.y * 0.5 + 0.6, 0.0, 1.0));
     }
-    float tp = uTime - ((fx & 8) != 0 ? h.t / uC : 0.0);
+    float tp = gTime - ((fx & 8) != 0 ? h.t / uC : 0.0);
     // soft shadows: the sun is a bit wide, jitter the shadow ray per sample
     vec3 j = cosDir(uSun);
     vec3 sd = normalize(uSun + (j - uSun * dot(j, uSun)) * 0.006);
-    float lit = trace(p + n * 0.05, sd, 900.0, tp).mat == SKY ? cloudShadow(p) : 0.0;
+    float lit = trace(p + ng * 0.05, sd, 900.0, tp).mat == SKY ? cloudShadow(p) : 0.0;
     // one ao ray per sample, 16 samples average it out
     float occ = 1.0;
-    if (length(h.mv) < 1e-5) {
-        Hit ah = trace(p + n * 0.05, cosDir(n), 9.0, tp);
-        occ = ah.mat == SKY ? 1.0 : (ah.mat == GROUND ? 0.75 : 0.35 + 0.45 * ah.t / 9.0);
+    // bounce rays on every other sample only (x2 weight), 8 rays a pixel is plenty after the denoise
+    int every = gSamples >= 8 ? 2 : 1;
+    if (length(h.mv) < 1e-5) s.gi = true;
+    if (s.gi && gSample % every == 0) {
+        // one bounce: follow a cosine ray, light whatever it hits with sun + rough sky
+        vec3 bd = cosDirN(n, gSample / every, gSamples / every);
+        if (dot(bd, ng) < 0.0) bd = reflect(bd, ng);
+        Hit bh = trace(p + ng * 0.05, bd, 2500.0, tp);
+        s.bw = float(every);
+        s.bdir = bd;
+        if (bh.mat == SKY) {
+            s.bsky = true;
+        } else {
+            Surf b = s;
+            b.mc = M_CONC;
+            b.spec = 0.0;
+            vec3 bp = p + ng * 0.05 + bd * bh.t;
+            gRd = bd;
+            gNg = bh.n;
+            gFoot = 0.3;  // bounce light is blurry anyway, sample the textures coarse
+            materialOf(bh, bp, b);
+            s.brgb = b.rgb;
+            s.bmc = b.mc;
+            float bl = trace(bp + bh.n * 0.05, uSun, 600.0, tp).mat == SKY ? 1.0 : 0.0;
+            s.bsun = max(dot(bh.n, uSun), 0.0) * bl;
+            s.bamb = (0.55 + 0.45 * bh.n.y) * b.ao;
+            s.btemp = surfTemp(b.rgb, b.mc, s.bsun);
+            s.bfog = 1.0 - exp(-bh.t / 1100.0);
+        }
     }
     // cars get lit in their own frame
     // shadow test stays in city frame, blocked is blocked
@@ -1209,22 +1476,28 @@ Surf shade(vec3 ro, vec3 rd) {
         s.refl = toFrame(rr, -h.mv);
         s.drefl = gm * (1.0 + dot(h.mv, s.refl));
     }
-    s.temp = 290.0 + 16.0 * s.sunTerm;
+    s.temp = surfTemp(s.rgb, s.mc, s.sunTerm);
     s.fog = 1.0 - exp(-h.t / 1100.0);
+    s.nrm = ng;
+    s.dist = h.t;
     if (s.spec >= 0.14 || s.coat) {
         // glass and car paint: more mirror at grazing angles, and it actually reflects the city
         float cv = clamp(-dot(rd, n), 0.0, 1.0);
         s.spec = s.spec + ((s.coat ? 0.6 : 0.85) - s.spec) * pow(1.0 - cv, 5.0);
         if (!s.rel) {
-            Hit rh = trace(p + n * 0.05, s.refl, 3000.0, tp);
+            Hit rh = trace(p + ng * 0.05, s.refl, 3000.0, tp);
             if (rh.mat != SKY) {
                 Surf r = s;
                 r.spec = 0.0;
-                vec3 rp = p + n * 0.05 + s.refl * rh.t;
+                r.mc = M_CONC;
+                vec3 rp = p + ng * 0.05 + s.refl * rh.t;
+                gRd = s.refl;
+                gNg = rh.n;
+                gFoot = (h.t + rh.t) * gPixAng;
                 materialOf(rh, rp, r);
                 s.rhit = true;
                 s.rrgb = r.rgb;
-                s.rirr = r.irr;
+                s.rmc = r.mc;
                 s.rsun = max(dot(rh.n, uSun), 0.0) * (trace(rp + rh.n * 0.05, uSun, 600.0, tp).mat == SKY ? 1.0 : 0.0);
                 s.rsky = (0.55 + 0.45 * rh.n.y) * r.ao;
                 s.rfog = 1.0 - exp(-(h.t + rh.t) / 1100.0);
@@ -1254,7 +1527,7 @@ float skyRadDisc(float um, float sunB, vec3 dir, bool disc) {
     float ray = pow(0.45 / um, 4.0);
     float cs = dot(dir, uSun);
     float rad = sun * (ray * mix(0.30, 0.15, sqrt(up)) + 0.12 * (1.0 - up) * (1.0 - up) + 1.5 * pow(max(cs, 0.0), 48.0));
-    if (disc && cs > 0.99996) rad += sunB * ozone(um);  // 0.99996 is how big the sun looks
+    if (disc && cs > 0.999989) rad += sunB * ozone(um);  // sun is 0.267 deg in radius, cos of that
     rad += 0.8 * planck(um, 255.0);  // cold sky glows at like 255 k
     return rad;
 }
@@ -1267,16 +1540,79 @@ float cloudRad(float sunL, float skyUp, float lit) {
     return sunL * 0.92 * lit + 0.35 * skyUp;
 }
 
-float refl(float l, vec3 c, float uvr, float irr) {
-    float v = mix(c.b, c.g, smoothstep(470.0, 510.0, l));
-    v = mix(v, c.r, smoothstep(565.0, 605.0, l));
-    v = mix(uvr, v, smoothstep(360.0, 410.0, l));
-    v = mix(v, irr, smoothstep(690.0, 760.0, l));
-    v = mix(v, 0.08, smoothstep(2500.0, 4500.0, l));
-    return v;
+// measured reflectance of a class, um from 0.3 to 16 (held flat outside)
+float classRefl(int m, float um) {
+    float k = log(um / 0.30) / log(16.0 / 0.30) * 63.0;
+    return texture(uClassTex, vec2((k + 0.5) / 64.0, (float(m) + 0.5) / float(NCLS))).r;
+}
+
+// jakob & hanika sigmoid spectrum, l in nm
+float sigSpec(vec3 c, float l) {
+    float t = (l - 380.0) / 400.0;
+    float x = (c.x * t + c.y) * t + c.z;
+    return 0.5 + 0.5 * x * inversesqrt(1.0 + x * x);
+}
+
+float ssmooth(float u) { return u * u * (3.0 - 2.0 * u); }
+
+// rgb -> sigmoid coefficients, same table layout as pbrt (max channel, then the other two over it)
+vec3 rgbCoef(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    if (c.r == c.g && c.g == c.b) {
+        float v = clamp(c.r, 1e-4, 1.0 - 1e-4);
+        return vec3(0.0, 0.0, (v - 0.5) / sqrt(v * (1.0 - v)));
+    }
+    int i = c.r >= c.g ? (c.r >= c.b ? 0 : 2) : (c.g >= c.b ? 1 : 2);
+    float z = c[i];
+    float x = c[(i + 1) % 3] / z;
+    float y = c[(i + 2) % 3] / z;
+    // table z knots are smoothstep(smoothstep(k/31)), find k by bisection
+    float lo = 0.0, hi = 1.0;
+    for (int it = 0; it < 16; it++) {
+        float m = 0.5 * (lo + hi);
+        if (ssmooth(ssmooth(m)) < z) lo = m; else hi = m;
+    }
+    float kf = min(floor(lo * 31.0), 30.0);
+    float z0 = ssmooth(ssmooth(kf / 31.0));
+    float z1 = ssmooth(ssmooth((kf + 1.0) / 31.0));
+    float zf = kf + clamp((z - z0) / (z1 - z0), 0.0, 1.0);
+    vec3 uvw = vec3((x * 31.0 + 0.5) / 32.0, (y * 31.0 + 0.5) / 32.0, (float(i) * 32.0 + zf + 0.5) / 96.0);
+    return texture(uSpecTex, uvw).rgb;
+}
+
+// how bright each class is in sun, made by make_spectra.py
+const float CLASS_Y[11] = float[11](0.3016, 0.1006, 0.1144, 0.1128, 0.1639, 0.0430, 0.0819, 0.1066, 0.4985, 0.5003, 0.5846);
+
+// reflectance at um: visible 400-680 nm is the surface's own colour,
+// outside it the measured class curve, scaled by how much brighter/darker this surface is than the sample.
+// past ~3 um pigment doesnt matter any more, the class curve takes over fully
+float matRefl(float um, int mc, vec3 sc, float kuv, float kir) {
+    float l = um * 1000.0;
+    if (l >= 400.0 && l <= 680.0) return sigSpec(sc, l);
+    float k = l < 400.0 ? kuv : mix(kir, 1.0, smoothstep(2.0, 4.0, um));
+    float c = min(classRefl(mc, um) * k, 0.98);
+    if (l > 680.0 && l < 760.0) return mix(sigSpec(sc, l), c, smoothstep(680.0, 760.0, l));
+    if (l < 400.0 && l > 360.0) return mix(sigSpec(sc, l), c, smoothstep(400.0, 360.0, l));
+    return c;
+}
+
+void prepSpec(inout Surf s) {
+    s.sc = rgbCoef(s.rgb);
+    s.kuv = clamp(dot(s.rgb, vec3(0.2126, 0.7152, 0.0722)) / CLASS_Y[s.mc], 0.1, 4.0);
+    s.kir = s.kuv;
+    if (s.bw > 0.0 && !s.bsky) {
+        s.bsc = rgbCoef(s.brgb);
+        s.bk = clamp(dot(s.brgb, vec3(0.2126, 0.7152, 0.0722)) / CLASS_Y[s.bmc], 0.1, 4.0);
+    }
+    if (s.rhit) {
+        s.rsc = rgbCoef(s.rrgb);
+        s.rkuv = clamp(dot(s.rrgb, vec3(0.2126, 0.7152, 0.0722)) / CLASS_Y[s.rmc], 0.1, 4.0);
+        s.rkir = s.rkuv;
+    }
 }
 
 float emitted(float um, Surf s) {
+    gInd = 0.0;
     float sunB = planck(um, 5778.0);
     float sunL = SUNK * sunB * ozone(um);
     float skyUp = skyRad(um, sunB, vec3(0.0, 1.0, 0.0));
@@ -1284,7 +1620,7 @@ float emitted(float um, Surf s) {
         float sk = skyRad(um, sunB, s.dir);
         return s.cloud > 0.0 ? mix(sk, cloudRad(sunL, skyUp, s.cloudLit), s.cloud) : sk;
     }
-    float r = refl(um * 1000.0, s.rgb, s.uvr, s.irr);
+    float r = matRefl(um, s.mc, s.sc, s.kuv, s.kir);
     // sun looks bluer or redder to a moving car
     float sunDirect = sunL;
     float skyIn = skyUp;
@@ -1317,7 +1653,26 @@ float emitted(float um, Surf s) {
         if (ds > 0.0) skyIn = skyUp * ns / ds;
         if (dg > 0.0) groundIn = sunL * ng / dg;
     }
-    float L = r * (sunDirect * s.sunTerm + groundIn * s.bounce + 0.6 * s.skyTerm * skyIn);
+    float L;
+    if (s.gi) {
+        // cosine-sampled ray: its radiance is an unbiased estimate of irradiance / pi
+        float Lin = 0.0;
+        if (s.bw == 0.0) {
+            Lin = 0.0;
+        } else if (s.bsky) {
+            Lin = skyRadDisc(um, sunB, s.bdir, false);
+        } else {
+            float rb = matRefl(um, s.bmc, s.bsc, s.bk, s.bk);
+            Lin = rb * (sunL * s.bsun + 0.6 * skyUp * s.bamb);
+            if (um > 2.0) Lin += (1.0 - rb) * planck(um, s.btemp);  // below 2 um body heat is <0.01% of sunlight
+            if (s.bfog > 0.01) Lin = mix(Lin, skyRad(um, sunB, normalize(vec3(s.bdir.x, 0.03, s.bdir.z))), s.bfog);
+        }
+        Lin *= s.bw;
+        L = r * (sunDirect * s.sunTerm + Lin);
+        gInd = r * Lin * (1.0 - s.fog);
+    } else {
+        L = r * (sunDirect * s.sunTerm + groundIn * s.bounce + 0.6 * s.skyTerm * skyIn);
+    }
     if (s.spec > 0.0) {
         vec3 rr = s.refl.y > 0.0 ? s.refl : normalize(vec3(s.refl.x, 0.02, s.refl.z));
         float ur = um * s.drefl;
@@ -1330,13 +1685,14 @@ float emitted(float um, Surf s) {
         }
         if (s.rel) sr *= pow(s.drefl, 5.0);
         if (s.rhit) {
-            float rr2 = refl(um * 1000.0, s.rrgb, 0.05, s.rirr);
-            sr = rr2 * (sunL * (s.rsun + 0.15) + 0.6 * s.rsky * skyUp) + 0.92 * planck(um, 295.0);
+            float rr2 = matRefl(um, s.rmc, s.rsc, s.rkuv, s.rkir);
+            sr = rr2 * (sunL * (s.rsun + 0.15) + 0.6 * s.rsky * skyUp) + (1.0 - rr2) * planck(um, 295.0);
             sr = mix(sr, skyRad(um, sunB, normalize(vec3(s.refl.x, 0.03, s.refl.z))), s.rfog);
         }
         L += s.spec * sr;
     }
-    L += 0.92 * planck(um, s.temp);
+    // kirchhoff: whatever it doesnt reflect it emits
+    if (um > 2.0) L += (1.0 - r) * planck(um, s.temp);
     vec3 hz = normalize(vec3(s.dir.x, 0.03, s.dir.z));
     return mix(L, skyRad(um, sunB, hz), s.fog);
 }
@@ -1354,16 +1710,37 @@ vec3 cmf(float l) {
     return vec3(x, y, z);
 }
 
-// aces tonemap, everyone uses this one ngl
-vec3 aces(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+// agx tone curve (the blender 4 one), aces made grass neon
+vec3 agx(vec3 v) {
+    const mat3 inset = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                            0.0784335999999992, 0.878468636469772, 0.0784336,
+                            0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 outset = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+                             -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+                             -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float lo = -12.47393;
+    const float hi = 4.026069;
+    v = inset * max(v, 1e-10);
+    v = (clamp(log2(v), lo, hi) - lo) / (hi - lo);
+    vec3 v2 = v * v;
+    vec3 v4 = v2 * v2;
+    v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+    // a bit of saturation back, agx is grey otherwise
+    float g = dot(v, vec3(0.2126, 0.7152, 0.0722));
+    v = g + 1.1 * (v - g);
+    v = outset * v;
+    return pow(clamp(v, 0.0, 1.0), vec3(2.2));
 }
 
-vec3 pixel(vec2 frag) {
+vec3 srgb(vec3 c) {
+    return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+
+vec3 pixel(vec2 frag, out vec3 ind, out vec3 alb, out vec4 nd) {
     fx = frag.x < uSplit * uRes.x ? 0 : uFx;
     vec2 ndc = frag / uRes * 2.0 - 1.0;
     float aspect = uRes.x / uRes.y;
-    vec3 seen = normalize(uCamF + ndc.x * uTanHalf * aspect * uCamR + ndc.y * uTanHalf * uCamU);
+    vec3 seen = normalize(gCamF + ndc.x * uTanHalf * aspect * gCamR + ndc.y * uTanHalf * gCamU);
 
     float b = length(uBeta);
     float g = 1.0 / sqrt(max(1.0 - b * b, 1e-8));
@@ -1381,7 +1758,11 @@ vec3 pixel(vec2 frag) {
     // doppler, over 1 means bluer
     float D = b > 1e-5 ? 1.0 / (g * (1.0 - b * co)) : 1.0;
 
-    Surf s = shade(uCamPos, world);
+    gPixAng = 2.0 * uTanHalf / uRes.y * ((fx & 1) != 0 && b > 1e-5 ? 1.0 / (g * (1.0 - b * co)) : 1.0);
+    Surf s = shade(gCamPos, world);
+    if (!s.sky) prepSpec(s);
+    alb = s.sky ? vec3(0.0) : s.rgb;
+    nd = vec4(s.nrm, s.dist);
 
     bool shift = (fx & 2) != 0;
     bool bright = (fx & 4) != 0;
@@ -1398,18 +1779,23 @@ vec3 pixel(vec2 frag) {
     }
     float k = shift ? Dt : 1.0;
     vec3 xyz = vec3(0.0);
+    vec3 xyzI = vec3(0.0);
     vec3 rest = vec3(0.0);
     // 40 wavelengths, 380 to 770 nm
     for (int i = 0; i < BANDS; i++) {
         float l = 380.0 + 10.0 * float(i);
         vec3 w = cmf(l);
         xyz += w * emitted(l * 0.001 * k, s);
+        xyzI += w * gInd;
         if (shift && !bright) rest += w * emitted(l * 0.001, rs);
     }
-    if (bright) xyz *= shift ? pow(Dt, 5.0) : pow(Dt, 4.0);
-    if (shift && !bright) xyz *= rest.y / max(xyz.y, 1e-20);
+    float scl = bright ? (shift ? pow(Dt, 5.0) : pow(Dt, 4.0)) : 1.0;
+    if (shift && !bright) scl = rest.y / max(xyz.y, 1e-20);
+    xyz *= scl;
+    xyzI *= scl;
 
     mat3 toRgb = mat3(3.2406, -0.9689, 0.0557, -1.5372, 1.8758, -0.2040, -0.4986, 0.0415, 1.0570);
+    ind = max(toRgb * xyzI / uWhite, 0.0);
     return max(toRgb * xyz / uWhite, 0.0);
 }
 
@@ -1427,21 +1813,53 @@ void main() {
     int n = max(uSpp, 1);
     vec3 lin = vec3(0.0);
     vec3 col = vec3(0.0);
+    vec3 linI = vec3(0.0);
+    vec3 colD = vec3(0.0);
+    vec3 albS = vec3(0.0);
+    vec4 nd0 = vec4(0.0);
     for (int i = 0; i < n; i++) {
         gSeed = pcg(uint(gl_FragCoord.x) * 1973u ^ uint(gl_FragCoord.y) * 9277u ^ uint(i + 1) * 26699u);
         gSample = i;
+        gTurn = float(pcg(uint(gl_FragCoord.x) * 7919u ^ uint(gl_FragCoord.y) * 104729u) & 0xffffu) / 65536.0;
         gSamples = n;
-        vec3 c = pixel(gl_FragCoord.xy + sampleOffset(i, n));
+        // where in the shutter this sample is (golden-ratio shuffle so it isnt tied to the subpixel spot)
+        float sh = 0.5 * fract(float(i) * 0.618034 + gTurn);
+        gCamPos = mix(uCamPos, uCamPos0, sh);
+        gCamF = normalize(mix(uCamF, uCamF0, sh));
+        gCamR = normalize(mix(uCamR, uCamR0, sh));
+        gCamU = normalize(mix(uCamU, uCamU0, sh));
+        gTime = mix(uTime, uTime0, sh);
+        vec3 ind, alb;
+        vec4 nd;
+        vec3 c = pixel(gl_FragCoord.xy + sampleOffset(i, n), ind, alb, nd);
         lin += c;
-        col += aces(c * uExposure);
+        linI += ind;
+        albS += alb;
+        if (i == 0) nd0 = nd;
+        col += agx(c * uExposure * AGX_GAIN);
+        colD += agx((c - ind) * uExposure * AGX_GAIN);
     }
     lin /= float(n);
     col /= float(n);
+    colD /= float(n);
+    linI /= float(n);
+    albS /= float(n);
     if (uRaw == 1) {
         fragColor = vec4(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 0.0, 0.0, 1.0);
         return;
     }
-    vec3 rgb = pow(col, vec3(1.0 / 2.2));
-    if (uSplit > 0.0 && abs(gl_FragCoord.x - uSplit * uRes.x) < 1.5) rgb = vec3(1.0);
+    bool line = uSplit > 0.0 && abs(gl_FragCoord.x - uSplit * uRes.x) < 1.5;
+    if (uDenoise == 1) {
+        // tone-mapped colour stays as is, the denoise pass swaps the noisy bounce light for a filtered one
+        float ex = uExposure * AGX_GAIN;
+        // direct light tone-mapped per sample (clean bright edges), bounce light gets added after filtering
+        fragColor = vec4(line ? vec3(1.0) : colD, line ? 0.0 : nd0.w);
+        oDirect = vec4((lin - linI) * ex, nd0.x);
+        oInd = vec4(linI * ex, nd0.y);
+        oAlb = vec4(albS, nd0.z);
+        return;
+    }
+    vec3 rgb = srgb(col);
+    if (line) rgb = vec3(1.0);
     fragColor = vec4(rgb, 1.0);
 }

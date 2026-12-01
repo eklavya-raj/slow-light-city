@@ -61,7 +61,11 @@ typedef char GLchar;
     X(void, glDeleteFramebuffers, GLsizei, const GLuint*) \
     X(void, glBindFramebuffer, GLenum, GLuint) \
     X(void, glFramebufferTexture2D, GLenum, GLenum, GLenum, GLuint, GLint) \
-    X(GLenum, glCheckFramebufferStatus, GLenum)
+    X(GLenum, glCheckFramebufferStatus, GLenum) \
+    X(void, glActiveTexture, GLenum) \
+    X(void, glDrawBuffers, GLsizei, const GLenum*) \
+    X(void, glGenerateMipmap, GLenum) \
+    X(void, glTexImage3D, GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*)
 
 #define X(ret, name, ...) typedef ret(APIENTRY* name##_t)(__VA_ARGS__); static name##_t name;
 GL_LIST(X)
@@ -233,12 +237,17 @@ static GLuint compile(GLenum type, const std::string& src) {
     return sh;
 }
 
+static GLuint buildProgramSrc(const std::string& src);
 static GLuint buildProgram(const std::string& fragPath) {
     std::string src = readFile(fragPath);
     if (src.empty()) {
         printf("cannot read %s\n", fragPath.c_str());
         return 0;
     }
+    return buildProgramSrc(src);
+}
+
+static GLuint buildProgramSrc(const std::string& src) {
     GLuint vs = compile(GL_VERTEX_SHADER, kVert);
     GLuint fs = compile(GL_FRAGMENT_SHADER, src);
     if (!vs || !fs) return 0;
@@ -261,19 +270,124 @@ static GLuint buildProgram(const std::string& fragPath) {
 }
 
 static float gWhite[3];
+// tone curve shared with city.frag (copied in so the denoise pass matches it exactly)
+static const std::string gAgxSrc = R"GLSL(
+vec3 agx(vec3 v) {
+    const mat3 inset = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                            0.0784335999999992, 0.878468636469772, 0.0784336,
+                            0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    const mat3 outset = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+                             -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+                             -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    const float lo = -12.47393;
+    const float hi = 4.026069;
+    v = inset * max(v, 1e-10);
+    v = (clamp(log2(v), lo, hi) - lo) / (hi - lo);
+    vec3 v2 = v * v;
+    vec3 v4 = v2 * v2;
+    v = 15.5 * v4 * v2 - 40.14 * v4 * v + 31.96 * v4 - 6.868 * v2 * v + 0.4298 * v2 + 0.1191 * v - 0.00232;
+    // a bit of saturation back, agx is grey otherwise
+    float g = dot(v, vec3(0.2126, 0.7152, 0.0722));
+    v = g + 1.1 * (v - g);
+    v = outset * v;
+    return pow(clamp(v, 0.0, 1.0), vec3(2.2));
+}
 
-static void draw(GLuint prog, const Sim& s, int w, int h, bool raw = false) {
+vec3 srgb(vec3 c) {
+    return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+)GLSL";
+static std::string gSpecDir;
+// previous frame's camera, for motion blur (only set while rendering a path)
+static bool gHavePrev = false;
+static V3 gPrevPos, gPrevF, gPrevR, gPrevU;
+static double gPrevWorld = 0.0;
+static int gFrameNo = 0;
+static GLuint gClassTex = 0, gSpecTex = 0, gAlbTex = 0, gNrmTex = 0;
+static std::string gTexDir;
+
+// measured material spectra + the rgb->spectrum table, both made by spectra/make_spectra.py
+static void loadSpectra() {
+    std::string a = readFile(gSpecDir + "classes.bin");
+    std::string b = readFile(gSpecDir + "rgb2spec.bin");
+    if (a.size() != 11 * 64 * 4 || b.size() != 96 * 32 * 32 * 3 * 4) {
+        printf("spectra tables missing or wrong size in %s (run make_spectra.py)\n", gSpecDir.c_str());
+        exit(1);
+    }
+    glGenTextures(1, &gClassTex);
+    glBindTexture(GL_TEXTURE_2D, gClassTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, 0x822E, 64, 11, 0, 0x1903, GL_FLOAT, a.data());  // R32F, RED
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+    glGenTextures(1, &gSpecTex);
+    glBindTexture(0x806F, gSpecTex);  // 3d
+    glTexImage3D(0x806F, 0, 0x8815, 32, 32, 96, 0, GL_RGB, GL_FLOAT, b.data());  // RGB32F
+    glTexParameteri(0x806F, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(0x806F, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(0x806F, GL_TEXTURE_WRAP_S, 0x812F);
+    glTexParameteri(0x806F, GL_TEXTURE_WRAP_T, 0x812F);
+    glTexParameteri(0x806F, 0x8072, 0x812F);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    // photo textures: 7 layers of 1024x1024, colour (srgb) and normal maps, made by textures/make_textures.py
+    std::string ta = readFile(gTexDir + "albedo.raw");
+    std::string tn = readFile(gTexDir + "normal.raw");
+    if (ta.size() != 7u * 1024 * 1024 * 3 || tn.size() != ta.size()) {
+        printf("textures missing in %s (run make_textures.py)\n", gTexDir.c_str());
+        exit(1);
+    }
+    GLuint* ids[2] = {&gAlbTex, &gNrmTex};
+    const std::string* data[2] = {&ta, &tn};
+    for (int k = 0; k < 2; k++) {
+        glGenTextures(1, ids[k]);
+        glBindTexture(0x8C1A, *ids[k]);  // 2d array
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage3D(0x8C1A, 0, k == 0 ? 0x8C41 : 0x8051, 1024, 1024, 7, 0, GL_RGB, GL_UNSIGNED_BYTE, data[k]->data());  // SRGB8 / RGB8
+        glGenerateMipmap(0x8C1A);
+        glTexParameteri(0x8C1A, GL_TEXTURE_MIN_FILTER, 0x2703);  // trilinear
+        glTexParameteri(0x8C1A, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(0x8C1A, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(0x8C1A, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glTexParameterf(0x8C1A, 0x84FE, 16.0f);  // anisotropic, the road is always at a grazing angle
+    }
+    glBindTexture(0x8C1A, 0);
+}
+
+static void drawPass(GLuint prog, const Sim& s, int w, int h, bool raw, int denoise) {
     V3 f, r, u;
     basis(s, f, r, u);
     V3 b = betaOf(s);
     V3 sun = norm(v3(-0.5f, 0.78f, -0.42f));  // sun up and to the left
     glViewport(0, 0, w, h);
     glUseProgram(prog);
+    if (!gClassTex) loadSpectra();
+    glActiveTexture(0x84C1);
+    glBindTexture(GL_TEXTURE_2D, gClassTex);
+    glActiveTexture(0x84C2);
+    glBindTexture(0x806F, gSpecTex);
+    glActiveTexture(0x84C0);
+    glUniform1i(glGetUniformLocation(prog, "uClassTex"), 1);
+    glUniform1i(glGetUniformLocation(prog, "uSpecTex"), 2);
+    glActiveTexture(0x84C0 + 7);
+    glBindTexture(0x8C1A, gAlbTex);
+    glActiveTexture(0x84C0 + 8);
+    glBindTexture(0x8C1A, gNrmTex);
+    glActiveTexture(0x84C0);
+    glUniform1i(glGetUniformLocation(prog, "uAlbTex"), 7);
+    glUniform1i(glGetUniformLocation(prog, "uNrmTex"), 8);
     glUniform2f(glGetUniformLocation(prog, "uRes"), (float)w, (float)h);
     glUniform3f(glGetUniformLocation(prog, "uCamPos"), s.pos.x, s.pos.y, s.pos.z);
     glUniform3f(glGetUniformLocation(prog, "uCamF"), f.x, f.y, f.z);
     glUniform3f(glGetUniformLocation(prog, "uCamR"), r.x, r.y, r.z);
     glUniform3f(glGetUniformLocation(prog, "uCamU"), u.x, u.y, u.z);
+    V3 p0 = gHavePrev ? gPrevPos : s.pos, f0 = gHavePrev ? gPrevF : f, r0 = gHavePrev ? gPrevR : r, u0 = gHavePrev ? gPrevU : u;
+    glUniform3f(glGetUniformLocation(prog, "uCamPos0"), p0.x, p0.y, p0.z);
+    glUniform3f(glGetUniformLocation(prog, "uCamF0"), f0.x, f0.y, f0.z);
+    glUniform3f(glGetUniformLocation(prog, "uCamR0"), r0.x, r0.y, r0.z);
+    glUniform3f(glGetUniformLocation(prog, "uCamU0"), u0.x, u0.y, u0.z);
+    glUniform1f(glGetUniformLocation(prog, "uTime0"), (float)(gHavePrev ? gPrevWorld : s.world));
     glUniform1f(glGetUniformLocation(prog, "uTanHalf"), tanf(s.fov * 0.5f * 3.14159265f / 180.0f));
     glUniform3f(glGetUniformLocation(prog, "uBeta"), b.x, b.y, b.z);
     glUniform1f(glGetUniformLocation(prog, "uC"), s.c);
@@ -287,6 +401,126 @@ static void draw(GLuint prog, const Sim& s, int w, int h, bool raw = false) {
     glUniform1f(glGetUniformLocation(prog, "uSplit"), s.split);
     glUniform1f(glGetUniformLocation(prog, "uCarBeta"), s.carBeta);
     glUniform1i(glGetUniformLocation(prog, "uTraffic"), s.traffic ? 1 : 0);
+    glUniform1i(glGetUniformLocation(prog, "uDenoise"), denoise);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+// denoise: the city shader writes tone-mapped colour + direct + bounce light + surface colour + normal/depth,
+// this pass blurs only the bounce light, and only across pixels with the same normal and depth
+static const char* kDenoiseFrag = R"GLSL(#version 330
+uniform sampler2D tCol;
+uniform sampler2D tDir;
+uniform sampler2D tInd;
+uniform sampler2D tAlb;
+uniform int uDbg;
+uniform int uFrame;
+out vec4 o;
+@AGX@
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    ivec2 sz = textureSize(tCol, 0);
+    vec4 c0 = texelFetch(tCol, p, 0);
+    vec4 d0 = texelFetch(tDir, p, 0);
+    vec4 i0 = texelFetch(tInd, p, 0);
+    vec4 a0 = texelFetch(tAlb, p, 0);
+    vec3 col = c0.rgb;
+    float z0 = c0.a;
+    // lens glare: a little of the light spreads wide, like a real camera (mip chain of the direct light)
+    vec2 uv = (vec2(p) + 0.5) / vec2(sz);
+    vec3 glow = 0.5 * textureLod(tDir, uv, 3.0).rgb + 0.3 * textureLod(tDir, uv, 5.0).rgb + 0.2 * textureLod(tDir, uv, 7.0).rgb;
+    // only light brighter than paper-white blooms, so shade stays deep
+    vec3 extra = 0.06 * max(glow - 2.0, 0.0);
+    if (z0 <= 0.0) col += agx(d0.rgb + i0.rgb + extra) - agx(d0.rgb);
+    if (z0 > 0.0) {
+        vec3 n0 = vec3(d0.a, i0.a, a0.a);
+        vec3 sum = vec3(0.0);
+        float ws = 0.0;
+        for (int y = -3; y <= 3; y++) {
+            for (int x = -3; x <= 3; x++) {
+                ivec2 q = clamp(p + ivec2(x, y) * 2, ivec2(0), sz - 1);
+                vec4 cq = texelFetch(tCol, q, 0);
+                if (cq.a <= 0.0) continue;
+                vec4 iq = texelFetch(tInd, q, 0);
+                vec4 aq = texelFetch(tAlb, q, 0);
+                vec3 nq = vec3(texelFetch(tDir, q, 0).a, iq.a, aq.a);
+                float w = exp(-float(x * x + y * y) / 8.0) * pow(max(dot(n0, nq), 0.0), 16.0) *
+                          exp(-abs(cq.a - z0) / (0.03 * z0 + 0.05));
+                sum += w * iq.rgb / max(aq.rgb, vec3(0.02));
+                ws += w;
+            }
+        }
+        vec3 ind = ws > 0.0 ? sum / ws * max(a0.rgb, vec3(0.02)) : i0.rgb;
+        col += agx(d0.rgb + ind + extra) - agx(d0.rgb);
+        if (uDbg == 1) col = agx(d0.rgb);
+        if (uDbg == 2) col = agx(i0.rgb);
+        if (uDbg == 3) col = agx(ind);
+    }
+    // soft vignette and a touch of grain, new every frame
+    vec2 vc = uv - 0.5;
+    col *= 1.0 - 0.22 * dot(vc, vc) * 2.0;
+    uint hs = uint(p.x) * 1973u ^ uint(p.y) * 9277u ^ uint(uFrame) * 26699u;
+    hs = hs * 747796405u + 2891336453u;
+    hs = ((hs >> ((hs >> 28u) + 4u)) ^ hs) * 277803737u;
+    float gr = float((hs >> 22u) ^ hs & 0xffffu) / 65536.0 - 0.5;
+    // grain goes on after the display curve, otherwise the dark parts get way too much of it
+    o = vec4(clamp(srgb(clamp(col, 0.0, 1.0)) + gr * 0.008, 0.0, 1.0), 1.0);
+}
+)GLSL";
+
+static GLuint gDnProg = 0, gDnFbo = 0, gDnTex[4] = {0, 0, 0, 0};
+static int gDnW = 0, gDnH = 0;
+
+static void draw(GLuint prog, const Sim& s, int w, int h, bool raw = false) {
+    if (raw || glGetUniformLocation(prog, "uDenoise") < 0) {
+        drawPass(prog, s, w, h, raw, 0);  // old shaders draw straight out
+        return;
+    }
+    GLint prev = 0;
+    glGetIntegerv(0x8CA6, &prev);  // whatever fbo the caller had bound
+    if (!gDnProg) {
+        std::string src = kDenoiseFrag;
+        src.replace(src.find("@AGX@"), 5, gAgxSrc);
+        gDnProg = buildProgramSrc(src);
+        if (!gDnProg) exit(1);
+    }
+    if (gDnW != w || gDnH != h) {
+        if (gDnFbo) {
+            glDeleteFramebuffers(1, &gDnFbo);
+            glDeleteTextures(4, gDnTex);
+        }
+        glGenTextures(4, gDnTex);
+        glGenFramebuffers(1, &gDnFbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, gDnFbo);
+        for (int i = 0; i < 4; i++) {
+            glBindTexture(GL_TEXTURE_2D, gDnTex[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, 0x881A, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);  // RGBA16F
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, i == 1 ? 0x2703 : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, i == 1 ? GL_LINEAR : GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812F);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812F);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, gDnTex[i], 0);
+        }
+        gDnW = w;
+        gDnH = h;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, gDnFbo);
+    GLenum bufs[4] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2, GL_COLOR_ATTACHMENT0 + 3};
+    glDrawBuffers(4, bufs);
+    drawPass(prog, s, w, h, false, 1);
+    glBindTexture(GL_TEXTURE_2D, gDnTex[1]);
+    glGenerateMipmap(GL_TEXTURE_2D);  // for the glare
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
+    glViewport(0, 0, w, h);
+    glUseProgram(gDnProg);
+    const char* names[4] = {"tCol", "tDir", "tInd", "tAlb"};
+    for (int i = 0; i < 4; i++) {
+        glActiveTexture(0x84C0 + 3 + i);
+        glBindTexture(GL_TEXTURE_2D, gDnTex[i]);
+        glUniform1i(glGetUniformLocation(gDnProg, names[i]), 3 + i);
+    }
+    glUniform1i(glGetUniformLocation(gDnProg, "uFrame"), gFrameNo++);
+    glUniform1i(glGetUniformLocation(gDnProg, "uDbg"), getenv("LS_DNDEBUG") ? atoi(getenv("LS_DNDEBUG")) : 0);
+    glActiveTexture(0x84C0);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
@@ -788,6 +1022,7 @@ static int renderPath(GLuint prog, Sim s, const std::string& pathFile, const std
             const PathKey& k = keys[nextCut++];
             if (k.hasPos) s.pos = k.pos;
             if (k.v.count("world")) s.world = k.v.at("world");
+            if (k.hasPos || k.v.count("world")) gHavePrev = false;  // a cut, dont smear across it
         }
         s.yaw = pathValue(keys, "yaw", tau, 0.0f) * kDeg;
         s.pitch = pathValue(keys, "pitch", tau, 0.0f) * kDeg;
@@ -812,8 +1047,13 @@ static int renderPath(GLuint prog, Sim s, const std::string& pathFile, const std
             if (f == 0) s.gain = target;
             else s.gain = expf(logf(s.gain) + (logf(target) - logf(s.gain)) * (1.0f - expf(-dt / 0.35f)));
         }
+        if (f == 0) gHavePrev = false;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         draw(prog, s, w, h);
+        basis(s, gPrevF, gPrevR, gPrevU);
+        gPrevPos = s.pos;
+        gPrevWorld = s.world;
+        gHavePrev = true;
         if (s.hud) hudDraw(s, w, h);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -994,6 +1234,8 @@ int main(int argc, char** argv) {
     std::string fragPath = dir + "\\src\\city.frag";
     gRoot = dir + "\\..\\..\\..";
 
+    gSpecDir = dir + "\\spectra\\";
+    gTexDir = dir + "\\textures\\";
     std::string shotPath, pathFile, videoOut, framesOut;
     int hudArg = -1;
     int shotW = 1920, shotH = 1080;
