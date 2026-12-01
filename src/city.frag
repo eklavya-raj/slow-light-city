@@ -51,9 +51,22 @@ uniform samplerBuffer uInst;    // world -> model rows, bvh root
 uniform samplerBuffer uMat;     // colour, texture layers, class, spec
 uniform sampler2DArray uMeshAlb;
 uniform sampler2DArray uMeshNrm;
-uniform float uAirmass;
+uniform float uAirmass;  // 0 = old look, no air between us and the sun
 uniform int uProf;  // profiling: 1 no mesh in bounce rays, 2 shadows, 4 reflections, 8 primary
-int gRayKind = 8;  // 0 = old look, no air between us and the sun
+int gRayKind = 8;
+uniform int uSampleIdx;
+#ifdef PASSES
+layout(rgba32f) uniform image2DArray uRec;
+const int L_HM = 0;   // camera ray's mesh hit (3 layers: t+n, ids, local pos)
+const int L_P = 3;    // camera ray's hit (4: + rest normal, car velocity code)
+const int L_B = 7;    // bounce hit (3, .w of the last = its sun visibility)
+const int L_R = 10;   // mirror hit (3, same)
+const int L_F = 13;   // sun visibility, bounce traced, mirror traced
+const int L_BD = 14;  // bounce direction
+const int L_RD = 15;  // mirror direction
+vec4 rec(int l) { return imageLoad(uRec, ivec3(ivec2(gl_FragCoord.xy), l)); }
+void put(int l, vec4 v) { imageStore(uRec, ivec3(ivec2(gl_FragCoord.xy), l), v); }
+#endif
 
 const float CELL = 40.0;
 const float LOT0 = 8.0;
@@ -201,6 +214,21 @@ void take(inout Hit h, float t, vec3 n, int mat, ivec2 c, int id) {
     h.lp = vec3(0.0);
     h.mv = vec3(0.0);
     h.nr = n;
+}
+
+vec4 hitIds(Hit h) { return vec4(float(h.mat), float(h.id), float(h.cell.x), float(h.cell.y)); }
+
+Hit unpackHit(vec4 a, vec4 b, vec4 c) {
+    Hit h;
+    h.t = a.x;
+    h.n = a.yzw;
+    h.mat = int(b.x);
+    h.id = int(b.y);
+    h.cell = ivec2(int(b.z), int(b.w));
+    h.lp = c.xyz;
+    h.mv = vec3(0.0);
+    h.nr = a.yzw;
+    return h;
 }
 
 bool box(vec3 ro, vec3 rd, vec3 lo, vec3 hi, out float tn, out vec3 n) {
@@ -798,7 +826,9 @@ Hit trace(vec3 ro, vec3 rd, float tmax, float t0) {
         if (tg < h.t) take(h, tg, vec3(0.0, 1.0, 0.0), GROUND, ivec2(0), 0);
     }
     testTower(ro, rd, h);
+#ifndef NOMESH
     if (uMesh == 1 && (uProf & gRayKind) == 0) meshTrace(ro, rd, h);
+#endif
     vec2 p = ro.xz / CELL;
     ivec2 c = ivec2(floor(p));
     vec2 d = rd.xz;
@@ -1140,7 +1170,7 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
     float hb = podium(c, bh);
     bool tower = abs(dot(p - vec3(o.x + 20.0, 0.0, o.y + 20.0), n)) < 10.5;
     float top = tower ? bh : (hb > 0.0 ? hb : bh);
-    float half = tower ? 8.3 : 11.3;
+    float halfW = tower ? 8.3 : 11.3;
     s.mc = style == 1 ? M_BRICK : M_CONC;
     s.ao = mix(0.55, 1.0, smoothstep(0.0, 2.5, y));
     s.canyon = smoothstep(0.0, 60.0, y);
@@ -1157,7 +1187,7 @@ void wallMat(vec3 p, vec3 n, ivec2 c, float dist, inout Surf s) {
         s.rgb = base * (y > top - 0.25 ? 1.05 : 0.78);
         return;
     }
-    if (abs(u) > half) return;
+    if (abs(u) > halfW) return;
     float fl = (y - 4.5) / 3.6;
     float fy = fract(fl);
     if (fy < 0.03) {
@@ -1635,8 +1665,15 @@ Surf shade(vec3 ro, vec3 rd) {
     s.bamb = 0.0;
     s.btemp = 293.0;
     s.bfog = 0.0;
+#ifdef SHADEPASS
+    vec4 F = rec(L_F), P3 = rec(L_P + 3);
+    Hit h = unpackHit(rec(L_P), rec(L_P + 1), rec(L_P + 2));
+    h.nr = P3.xyz;
+    if (P3.w != 0.0) h.mv = (abs(P3.w) > 1.5 ? vec3(0.0, 0.0, sign(P3.w)) : vec3(sign(P3.w), 0.0, 0.0)) * clamp(uCarBeta, 0.0, 0.995);
+#else
     gRayKind = 8;
     Hit h = trace(ro, rd, 6000.0, gTime);
+#endif
     if (h.mat == SKY) {
         clouds(ro, rd, s.cloud, s.cloudLit);
         return s;
@@ -1659,23 +1696,34 @@ Surf shade(vec3 ro, vec3 rd) {
     }
     float tp = gTime - ((fx & 8) != 0 ? h.t / uC : 0.0);
     // soft shadows: the sun is a bit wide, jitter the shadow ray per sample
+#ifdef SHADEPASS
+    float lit = F.x > 0.5 ? cloudShadow(p) : 0.0;
+#else
     vec3 j = cosDir(uSun);
     vec3 sd = normalize(uSun + (j - uSun * dot(j, uSun)) * 0.006);
     gAny = true;
     gRayKind = 2;
     float lit = trace(p + ng * 0.05, sd, 900.0, tp).mat == SKY ? cloudShadow(p) : 0.0;
     gAny = false;
+#endif
     // one ao ray per sample, 16 samples average it out
     float occ = 1.0;
     // bounce rays on every other sample only (x2 weight), 8 rays a pixel is plenty after the denoise
     int every = gSamples >= 8 ? 2 : 1;
     if (length(h.mv) < 1e-5) s.gi = true;
+#ifdef SHADEPASS
+    if (s.gi && gSample % every == 0 && F.y > 0.5) {
+        vec3 bd = rec(L_BD).xyz;
+        vec4 B2 = rec(L_B + 2);
+        Hit bh = unpackHit(rec(L_B), rec(L_B + 1), B2);
+#else
     if (s.gi && gSample % every == 0) {
         // one bounce: follow a cosine ray, light whatever it hits with sun + rough sky
         vec3 bd = cosDirN(n, gSample / every, gSamples / every);
         if (dot(bd, ng) < 0.0) bd = reflect(bd, ng);
         gRayKind = 1;
         Hit bh = trace(p + ng * 0.05, bd, 2500.0, tp);
+#endif
         s.bw = float(every);
         s.bdir = bd;
         if (bh.mat == SKY) {
@@ -1691,10 +1739,14 @@ Surf shade(vec3 ro, vec3 rd) {
             materialOf(bh, bp, b);
             s.brgb = b.rgb;
             s.bmc = b.mc;
+#ifdef SHADEPASS
+            float bl = B2.w;
+#else
             gAny = true;
             gRayKind = 2;
             float bl = trace(bp + bh.n * 0.05, uSun, 600.0, tp).mat == SKY ? 1.0 : 0.0;
             gAny = false;
+#endif
             s.bsun = max(dot(bh.n, uSun), 0.0) * bl;
             s.bamb = (0.55 + 0.45 * bh.n.y) * b.ao;
             s.btemp = surfTemp(b.rgb, b.mc, s.bsun);
@@ -1756,8 +1808,19 @@ Surf shade(vec3 ro, vec3 rd) {
         float cv = clamp(-dot(rd, n), 0.0, 1.0);
         s.spec = s.spec + ((s.coat ? 0.6 : 0.85) - s.spec) * pow(1.0 - cv, 5.0);
         if (!s.rel) {
+#ifdef SHADEPASS
+            Hit rh;
+            take(rh, 3000.0, vec3(0.0, 1.0, 0.0), SKY, ivec2(0), 0);
+            vec4 R2 = vec4(0.0);
+            if (F.z > 0.5) {
+                s.refl = rec(L_RD).xyz;
+                R2 = rec(L_R + 2);
+                rh = unpackHit(rec(L_R), rec(L_R + 1), R2);
+            }
+#else
             gRayKind = 4;
             Hit rh = trace(p + ng * 0.05, s.refl, 3000.0, tp);
+#endif
             if (rh.mat != SKY) {
                 Surf r = s;
                 r.spec = 0.0;
@@ -1770,10 +1833,14 @@ Surf shade(vec3 ro, vec3 rd) {
                 s.rhit = true;
                 s.rrgb = r.rgb;
                 s.rmc = r.mc;
+#ifdef SHADEPASS
+                s.rsun = max(dot(rh.n, uSun), 0.0) * R2.w;
+#else
                 gAny = true;
                 gRayKind = 2;
                 s.rsun = max(dot(rh.n, uSun), 0.0) * (trace(rp + rh.n * 0.05, uSun, 600.0, tp).mat == SKY ? 1.0 : 0.0);
                 gAny = false;
+#endif
                 s.rsky = (0.55 + 0.45 * rh.n.y) * r.ao;
                 s.rfog = 1.0 - exp(-(h.t + rh.t) / FOGD);
             }
@@ -2025,7 +2092,8 @@ vec3 srgb(vec3 c) {
     return mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
 }
 
-vec3 pixel(vec2 frag, out vec3 ind, out vec3 alb, out vec4 nd) {
+// where this pixel's light comes from in the city frame (aberration), and its doppler factor
+vec3 camWorld(vec2 frag, out float D) {
     fx = frag.x < uSplit * uRes.x ? 0 : uFx;
     vec2 ndc = frag / uRes * 2.0 - 1.0;
     float aspect = uRes.x / uRes.y;
@@ -2044,10 +2112,16 @@ vec3 pixel(vec2 frag, out vec3 ind, out vec3 alb, out vec4 nd) {
         vec3 ph = pl > 1e-6 ? perp / pl : vec3(0.0);
         world = nv * cw + ph * sqrt(max(1.0 - cw * cw, 0.0));
     }
-    // doppler, over 1 means bluer
-    float D = b > 1e-5 ? 1.0 / (g * (1.0 - b * co)) : 1.0;
+    // doppler, over 1 means bluer: D, set below
 
     gPixAng = 2.0 * uTanHalf / uRes.y * ((fx & 1) != 0 && b > 1e-5 ? 1.0 / (g * (1.0 - b * co)) : 1.0);
+    D = b > 1e-5 ? 1.0 / (g * (1.0 - b * co)) : 1.0;
+    return world;
+}
+
+vec3 pixel(vec2 frag, out vec3 ind, out vec3 alb, out vec4 nd) {
+    float D;
+    vec3 world = camWorld(frag, D);
     Surf s = shade(gCamPos, world);
     if (!s.sky) prepSpec(s);
     alb = s.sky ? vec3(0.0) : s.rgb;
@@ -2098,6 +2172,194 @@ vec2 sampleOffset(int i, int n) {
     return (vec2(i % side, i / side) + 0.5) / float(side) - 0.5;
 }
 
+void beginSample(int i, int n) {
+    gSeed = pcg(uint(gl_FragCoord.x) * 1973u ^ uint(gl_FragCoord.y) * 9277u ^ uint(i + 1) * 26699u);
+    gSample = i;
+    gTurn = float(pcg(uint(gl_FragCoord.x) * 7919u ^ uint(gl_FragCoord.y) * 104729u) & 0xffffu) / 65536.0;
+    gSamples = n;
+    // where in the shutter this sample is (golden-ratio shuffle so it isnt tied to the subpixel spot)
+    float sh = 0.5 * fract(float(i) * 0.618034 + gTurn);
+    gCamPos = mix(uCamPos, uCamPos0, sh);
+    gCamF = normalize(mix(uCamF, uCamF0, sh));
+    gCamR = normalize(mix(uCamR, uCamR0, sh));
+    gCamU = normalize(mix(uCamU, uCamU0, sh));
+    gTime = mix(uTime, uTime0, sh);
+}
+
+#ifdef PASSES
+// ray directions get their own random stream, so every pass can rebuild them exactly
+void raySeed(uint salt) {
+    gSeed = pcg(uint(gl_FragCoord.x) * 1973u ^ uint(gl_FragCoord.y) * 9277u ^ uint(gSample + 1) * 26699u ^ salt * 2654435769u);
+}
+
+vec3 sunRay() {
+    raySeed(11u);
+    vec3 j = cosDir(uSun);
+    return normalize(uSun + (j - uSun * dot(j, uSun)) * 0.006);
+}
+
+void putHit(int l, Hit h, float w) {
+    put(l, vec4(h.t, h.n));
+    put(l + 1, hitIds(h));
+    put(l + 2, vec4(h.lp, w));
+}
+
+Hit getHit(int l) { return unpackHit(rec(l), rec(l + 1), rec(l + 2)); }
+
+Hit skyHit(float t) {
+    Hit h;
+    take(h, t, vec3(0.0, 1.0, 0.0), SKY, ivec2(0), 0);
+    return h;
+}
+
+// camera ray for this sample: origin in gCamPos, direction returned
+vec3 passRay() {
+    int n = max(uSpp, 1);
+    beginSample(uSampleIdx, n);
+    float D;
+    return camWorld(gl_FragCoord.xy + sampleOffset(uSampleIdx, n), D);
+}
+#endif
+
+#if defined(MESHP)
+void main() {
+    vec3 rd = passRay();
+    Hit h = skyHit(6000.0);
+    meshTrace(gCamPos, rd, h);
+    putHit(L_HM, h, 0.0);
+}
+#elif defined(PROCA)
+void main() {
+    vec3 rd = passRay();
+    vec3 ro = gCamPos;
+    Hit hm = getHit(L_HM);
+    gRayKind = 8;
+    Hit h = trace(ro, rd, hm.mat == SKY ? 6000.0 : hm.t, gTime);
+    if (h.mat == SKY && hm.mat != SKY) h = hm;
+    float mvc = 0.0;
+    if (length(h.mv) > 1e-5) mvc = abs(h.mv.z) > abs(h.mv.x) ? 2.0 * sign(h.mv.z) : sign(h.mv.x);
+    putHit(L_P, h, 0.0);
+    put(L_P + 3, vec4(h.nr, mvc));
+    put(L_F, vec4(0.0));
+    if (h.mat == SKY) return;
+    vec3 p = ro + rd * h.t;
+    vec3 ng = h.n;
+    float tp = gTime - ((fx & 8) != 0 ? h.t / uC : 0.0);
+    gAny = true;
+    gRayKind = 2;
+    float vis = trace(p + ng * 0.05, sunRay(), 900.0, tp).mat == SKY ? 1.0 : 0.0;
+    gAny = false;
+    vec4 F = vec4(vis, 0.0, 0.0, 0.0);
+    int every = gSamples >= 8 ? 2 : 1;
+    if (length(h.mv) < 1e-5 && gSample % every == 0) {
+        raySeed(22u);
+        vec3 bd = cosDirN(ng, gSample / every, gSamples / every);
+        if (dot(bd, ng) < 0.0) bd = reflect(bd, ng);
+        gRayKind = 1;
+        putHit(L_B, trace(p + ng * 0.05, bd, 2500.0, tp), 0.0);
+        put(L_BD, vec4(bd, 0.0));
+        F.y = 1.0;
+    }
+    // mirror ray for glass and paint (moving cars reflect in their own frame, the ground is matte)
+    bool mirror = h.mat != GROUND && !(h.mat == MOVER && (fx & 2) != 0 && mvc != 0.0);
+    vec3 nrm = ng;
+    if (mirror && h.mat == MESH) {
+        vec4 c1 = texelFetch(uMat, h.id * 3 + 1), c2 = texelFetch(uMat, h.id * 3 + 2);
+        mirror = c2.x >= 0.14 || c2.y > 0.5 || c1.z > 1.5;
+        int inst = h.cell.x, tri = h.cell.y;
+        vec4 r0 = texelFetch(uInst, inst * 4), r1 = texelFetch(uInst, inst * 4 + 1), r2 = texelFetch(uInst, inst * 4 + 2);
+        vec3 no = texelFetch(uTriAtt, tri * 4).xyz * (1.0 - h.lp.x - h.lp.y) + texelFetch(uTriAtt, tri * 4 + 1).xyz * h.lp.x + texelFetch(uTriAtt, tri * 4 + 2).xyz * h.lp.y;
+        vec3 ns = r0.xyz * no.x + r1.xyz * no.y + r2.xyz * no.z;
+        if (dot(ns, ns) > 1e-12) {
+            ns = normalize(ns);
+            nrm = dot(ns, ng) < 0.0 ? -ns : ns;
+        }
+    }
+    if (mirror) {
+        vec3 dir = reflect(rd, nrm);
+        gRayKind = 4;
+        putHit(L_R, trace(p + ng * 0.05, dir, 3000.0, tp), 0.0);
+        put(L_RD, vec4(dir, 0.0));
+        F.z = 1.0;
+    }
+    put(L_F, F);
+}
+#elif defined(MESHS)
+void main() {
+    vec3 rd = passRay();
+    vec4 F = rec(L_F);
+    Hit h = getHit(L_P);
+    if (h.mat == SKY) return;
+    vec3 p = gCamPos + rd * h.t;
+    vec3 o = p + h.n * 0.05;
+    if (F.x > 0.5) {
+        Hit t = skyHit(900.0);
+        gAny = true;
+        meshTrace(o, sunRay(), t);
+        gAny = false;
+        if (t.mat != SKY) F.x = 0.0;
+    }
+    if (F.y > 0.5) {
+        Hit t = skyHit(rec(L_B).x);
+        meshTrace(o, rec(L_BD).xyz, t);
+        if (t.mat == MESH) putHit(L_B, t, 0.0);
+    }
+    if (F.z > 0.5) {
+        Hit t = skyHit(rec(L_R).x);
+        meshTrace(o, rec(L_RD).xyz, t);
+        if (t.mat == MESH) putHit(L_R, t, 0.0);
+    }
+    put(L_F, F);
+}
+#elif defined(PROCB) || defined(MESHB)
+// sun shadows of the bounce and mirror hits; city pass first, mesh pass only where the city let light through
+void main() {
+    vec3 rd = passRay();
+    vec4 F = rec(L_F);
+    Hit h = getHit(L_P);
+    if (h.mat == SKY) return;
+    vec3 o = gCamPos + rd * h.t + h.n * 0.05;
+    float tp = gTime - ((fx & 8) != 0 ? h.t / uC : 0.0);
+    for (int k = 0; k < 2; k++) {
+        if ((k == 0 ? F.y : F.z) < 0.5) continue;
+        int l = k == 0 ? L_B : L_R;
+        Hit b = getHit(l);
+        if (b.mat == SKY) continue;
+        vec4 b2 = rec(l + 2);
+        vec3 bp = o + rec(k == 0 ? L_BD : L_RD).xyz * b.t + b.n * 0.05;
+#ifdef PROCB
+        gAny = true;
+        gRayKind = 2;
+        b2.w = trace(bp, uSun, 600.0, tp).mat == SKY ? 1.0 : 0.0;
+        gAny = false;
+#else
+        if (b2.w < 0.5) continue;
+        Hit t = skyHit(600.0);
+        gAny = true;
+        meshTrace(bp, uSun, t);
+        gAny = false;
+        if (t.mat != SKY) b2.w = 0.0;
+#endif
+        put(l + 2, b2);
+    }
+}
+#elif defined(SHADEPASS)
+// one sample, shaded from the stored hits; the host adds the samples up with blending
+void main() {
+    int n = max(uSpp, 1);
+    int i = uSampleIdx;
+    beginSample(i, n);
+    vec3 ind, alb;
+    vec4 nd;
+    vec3 c = pixel(gl_FragCoord.xy + sampleOffset(i, n), ind, alb, nd);
+    float ex = uExposure * AGX_GAIN;
+    bool first = i == 0;
+    fragColor = vec4(agx((c - ind) * ex), first ? nd.w : 0.0);
+    oDirect = vec4((c - ind) * ex, first ? nd.x : 0.0);
+    oInd = vec4(ind * ex, first ? nd.y : 0.0);
+    oAlb = vec4(alb, first ? nd.z : 0.0);
+}
+#else
 void main() {
     int n = max(uSpp, 1);
     vec3 lin = vec3(0.0);
@@ -2107,17 +2369,7 @@ void main() {
     vec3 albS = vec3(0.0);
     vec4 nd0 = vec4(0.0);
     for (int i = 0; i < n; i++) {
-        gSeed = pcg(uint(gl_FragCoord.x) * 1973u ^ uint(gl_FragCoord.y) * 9277u ^ uint(i + 1) * 26699u);
-        gSample = i;
-        gTurn = float(pcg(uint(gl_FragCoord.x) * 7919u ^ uint(gl_FragCoord.y) * 104729u) & 0xffffu) / 65536.0;
-        gSamples = n;
-        // where in the shutter this sample is (golden-ratio shuffle so it isnt tied to the subpixel spot)
-        float sh = 0.5 * fract(float(i) * 0.618034 + gTurn);
-        gCamPos = mix(uCamPos, uCamPos0, sh);
-        gCamF = normalize(mix(uCamF, uCamF0, sh));
-        gCamR = normalize(mix(uCamR, uCamR0, sh));
-        gCamU = normalize(mix(uCamU, uCamU0, sh));
-        gTime = mix(uTime, uTime0, sh);
+        beginSample(i, n);
         vec3 ind, alb;
         vec4 nd;
         vec3 c = pixel(gl_FragCoord.xy + sampleOffset(i, n), ind, alb, nd);
@@ -2152,3 +2404,4 @@ void main() {
     if (line) rgb = vec3(1.0);
     fragColor = vec4(rgb, 1.0);
 }
+#endif
