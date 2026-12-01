@@ -51,6 +51,8 @@ uniform samplerBuffer uInst;    // world -> model rows, bvh root
 uniform samplerBuffer uMat;     // colour, texture layers, class, spec
 uniform sampler2DArray uMeshAlb;
 uniform sampler2DArray uMeshNrm;
+uniform vec4 uClk[16];  // wall clocks on the street: wall x, height, z, facing (-1 faces -x)
+uniform int uNClk;
 uniform float uAirmass;  // 0 = old look, no air between us and the sun
 uniform int uProf;  // profiling: 1 no mesh in bounce rays, 2 shadows, 4 reflections, 8 primary
 int gRayKind = 8;
@@ -90,6 +92,8 @@ const int POD = 10;
 const int MAST = 11;
 const int MOVER = 12;
 const int MESH = 13;
+const int CLOCK = 14;
+const float CLK_R = 0.8;  // station clock on the street (1.6 m across), metres
 
 // lanes  along z or x, offset, which way it drives
 // cross streets run half a gap behind so nobody crashes at junctions lol
@@ -351,7 +355,27 @@ bool leaves(vec3 ro, vec3 rd, vec3 c, float r, float tmax, out float t, out vec3
 }
 
 // the test street: no procedural buildings or cross streets here, the meshes take over
-bool inStreet(vec2 xz) { return uMesh == 1 && xz.x > -80.0 && xz.x < 80.0 && xz.y > -80.0 && xz.y < 360.0; }
+bool inStreet(vec2 xz) { return uMesh == 1 && xz.x > -80.0 && xz.x < 80.0 && xz.y > -130.0 && xz.y < 575.0; }
+// pocket park on the +x side (assets/layout.py PARK)
+// grass verge with the street trees, +x pavement, sunlit at golden hour (assets/layout.py VERGE)
+bool inVerge(vec2 xz) { return uMesh == 1 && xz.x > 5.4 && xz.x < 6.9 && xz.y > 176.0 && xz.y < 300.0; }
+bool inPark(vec2 xz) { return uMesh == 1 && xz.x > 8.3 && xz.x < 33.0 && xz.y > 31.0 && xz.y < 70.0; }
+
+// station clocks stuck on the street's walls, a flat disc each
+void testClocks(vec3 ro, vec3 rd, inout Hit h) {
+    for (int i = 0; i < 16; i++) {
+        if (i >= uNClk) break;
+        vec4 c = uClk[i];
+        if (rd.x * c.w >= 0.0) continue;  // only from the front
+        float t = (c.x - ro.x) / rd.x;
+        if (t <= 0.0 || t >= h.t) continue;
+        vec3 p = ro + rd * t;
+        vec2 q = vec2(-c.w * (p.z - c.z), p.y - c.y);
+        if (dot(q, q) > CLK_R * CLK_R) continue;
+        take(h, t, vec3(c.w, 0.0, 0.0), CLOCK, ivec2(i, 0), 0);
+        h.lp = vec3(q, 0.0);
+    }
+}
 
 bool gAny = false;  // shadow rays: any hit will do
 // haze distance: the old city keeps its 1.1 km, the test street gets a clear evening (~15 km visibility)
@@ -829,6 +853,7 @@ Hit trace(vec3 ro, vec3 rd, float tmax, float t0) {
 #ifndef NOMESH
     if (uMesh == 1 && (uProf & gRayKind) == 0) meshTrace(ro, rd, h);
 #endif
+    if (uMesh == 1) testClocks(ro, rd, h);
     vec2 p = ro.xz / CELL;
     ivec2 c = ivec2(floor(p));
     vec2 d = rd.xz;
@@ -1271,8 +1296,9 @@ void groundMat(vec3 p, inout Surf s) {
     float n1 = fbm(p.xz * 0.6, 3);
     s.ao = groundAO(p);
     if (inStreet(p.xz)) {
-        l.y = 20.0;
-        b = true;
+        // one long block each side, except the two cross streets with traffic
+        if (min(abs(p.z), abs(p.z - 160.0)) > 20.0) l.y = 20.0;
+        b = !inPark(p.xz);
         s.ao = 1.0;  // the bounce rays see the real buildings here
     }
     if (l.x > 5.0 && l.x < 35.0 && l.y > 5.0 && l.y < 35.0) {
@@ -1284,14 +1310,15 @@ void groundMat(vec3 p, inout Surf s) {
             s.mc = M_CONC;
             return;
         }
-        if (b) {
+        bool verge = inVerge(p.xz);
+        if (b && !verge) {
             float joint = max(step(0.94, fract(l.x / 1.5)), step(0.94, fract(l.y / 1.5)));
             vec3 tn;
             vec3 tx = texSurf(T_PAVE, p, vec3(0.0, 1.0, 0.0), tn);
             s.rgb = vec3(0.46, 0.44, 0.41) * lum(tx) / TEX_Y[T_PAVE] * (0.9 + 0.15 * n1) * (1.0 - 0.18 * joint);
             s.pn = tn;
             s.mc = M_CONC;
-        } else if (edge < 1.8) {
+        } else if (edge < 1.8 && !verge) {
             s.rgb = vec3(0.52, 0.47, 0.39) * (0.85 + 0.3 * n1);
             s.mc = M_CONC;
         } else {
@@ -1576,6 +1603,10 @@ void materialOf(Hit h, vec3 p, inout Surf s) {
     vec3 n = h.n;
     if (h.mat == MESH) {
         meshMat(h, p, s);
+        return;
+    }
+    if (h.mat == CLOCK) {
+        clockFace(h.lp.xy * (3.4 * CLOCK_K / CLK_R), h.t, s);
         return;
     }
     if (h.mat == GROUND) groundMat(p, s);
