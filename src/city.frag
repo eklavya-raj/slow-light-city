@@ -55,6 +55,10 @@ uniform vec4 uClk[16];  // wall clocks on the street: wall x, height, z, facing 
 uniform int uNClk;
 uniform int uMovRoot[8];  // bvh roots of the moving models: bus first, then cars
 uniform int uNMov;
+uniform ivec2 uMovW[8];   // each moving model's wheels: first, count
+uniform int uWhRoot[32];  // wheel bvh roots (each wheel is its own model, centred on its axle)
+uniform vec4 uWhC[32];    // axle centre in the car's frame, radius
+uniform float uWhW[32];   // half width
 uniform int uLegacy;  // bugs on purpose, for comparing: 1 light cars in the city frame (dark windows), 2 sun inside the sky samples (white dots)
 uniform float uAirmass;  // 0 = old look, no air between us and the sun
 uniform int uProf;  // profiling: 1 no mesh in bounce rays, 2 shadows, 4 reflections, 8 primary
@@ -359,7 +363,7 @@ bool leaves(vec3 ro, vec3 rd, vec3 c, float r, float tmax, out float t, out vec3
 }
 
 // the test street: no procedural buildings or cross streets here, the meshes take over
-bool inStreet(vec2 xz) { return uMesh == 1 && xz.x > -80.0 && xz.x < 80.0 && xz.y > -130.0 && xz.y < 575.0; }
+bool inStreet(vec2 xz) { return uMesh == 1; }  // with the real models on, the whole city is the meshed one
 // pocket park on the +x side (assets/layout.py PARK)
 // grass verge with the street trees, +x pavement, sunlit at golden hour (assets/layout.py VERGE)
 bool inVerge(vec2 xz) { return uMesh == 1 && xz.x > 5.4 && xz.x < 6.9 && xz.y > 176.0 && xz.y < 300.0; }
@@ -828,6 +832,32 @@ void meshMovers(vec3 ro, vec3 rd, float t0, inout Hit h) {
             Hit t = h;
             bool found = false;
             blasWalk(uMovRoot[model], lo, ld, ld, -1, e0, e1, e2, t, found);
+            // wheels roll: angle = distance / radius, at the time the light left the wheel
+            // (the car's own clock runs slow by gamma); each car starts at its own angle
+            float wAng = 0.0;
+            ivec2 wr = uMovW[model];
+            float gt = 1.0 / sqrt(1.0 - bu * bu);
+            for (int q = 0; q < wr.y && !(gAny && found); q++) {
+                int wi = wr.x + q;
+                vec4 C = uWhC[wi];
+                float hw = uWhW[wi];
+                if (slab(vec3(C.x - hw, C.y - C.w, C.z - C.w), vec3(C.x + hw, C.y + C.w, C.z + C.w), lo, linv, t.t) > 1e29) continue;
+                float sc = max(dot(C.xyz - lo, ld) / dot(ld, ld), 0.0);
+                float te = t0 - (delay ? sc / uC : 0.0);
+                float th = v * te / (gt * C.w) + 6.2832 * hash2(id, 305u);
+                float cth = cos(th), sth = sin(th);
+                // ray into the wheel's frame: Rx(-th) (p - C)
+                vec3 q0 = lo - C.xyz;
+                vec3 wo = vec3(q0.x, cth * q0.y + sth * q0.z, -sth * q0.y + cth * q0.z);
+                vec3 wd = vec3(ld.x, cth * ld.y + sth * ld.z, -sth * ld.y + cth * ld.z);
+                bool fw = false;
+                // normals back out by Rx(th): rows (1,0,0), (0,c,s), (0,-s,c)
+                blasWalk(uWhRoot[wi], wo, wd, ld, -1, e0, vec4(0.0, cth, sth, 0.0), vec4(0.0, -sth, cth, 0.0), t, fw);
+                if (fw) {
+                    found = true;
+                    wAng = th;
+                }
+            }
             if (!found) continue;
             int tri = t.cell.y;
             // geometric normal: back from the car's frame, squashed by the contraction
@@ -837,6 +867,7 @@ void meshMovers(vec3 ro, vec3 rd, float t0, inout Hit h) {
             nn = normalize(alongZ ? nn : nn.zyx);
             // smooth rest-frame normal for lighting the car in its own frame
             vec3 vn = texelFetch(uTriAtt, tri * 4).xyz * (1.0 - t.lp.x - t.lp.y) + texelFetch(uTriAtt, tri * 4 + 1).xyz * t.lp.x + texelFetch(uTriAtt, tri * 4 + 2).xyz * t.lp.y;
+            vn = vec3(vn.x, cos(wAng) * vn.y - sin(wAng) * vn.z, sin(wAng) * vn.y + cos(wAng) * vn.z);
             vn = dot(vn, vn) > 1e-12 ? normalize(laneToWorld(vn, code)) : laneToWorld(t.n, code);
             if (dot(vn, laneToWorld(t.n, code)) < 0.0) vn = -vn;
             h = t;
@@ -844,7 +875,7 @@ void meshMovers(vec3 ro, vec3 rd, float t0, inout Hit h) {
             h.n = nn;
             h.nr = vn;
             h.cell = ivec2(code, tri);
-            h.lp = vec3(t.lp.xy, 0.0);
+            h.lp = vec3(t.lp.xy, wAng);  // lp.z: the wheel's turn, so the material can turn its normals too
             h.mv = (alongZ ? vec3(0.0, 0.0, sg) : vec3(sg, 0.0, 0.0)) * bu;
             if (gAny) return;
             break;
@@ -952,7 +983,7 @@ Hit trace(vec3 ro, vec3 rd, float tmax, float t0) {
         float tg = -ro.y / rd.y;
         if (tg < h.t) take(h, tg, vec3(0.0, 1.0, 0.0), GROUND, ivec2(0), 0);
     }
-    testTower(ro, rd, h);
+    if (uMesh == 0) testTower(ro, rd, h);
 #ifndef NOMESH
     if (uMesh == 1 && (uProf & gRayKind) == 0) meshTrace(ro, rd, h);
 #endif
@@ -966,7 +997,7 @@ Hit trace(vec3 ro, vec3 rd, float tmax, float t0) {
     vec2 fr = p - vec2(c);
     vec2 next = vec2(st.x > 0 ? 1.0 - fr.x : fr.x, st.y > 0 ? 1.0 - fr.y : fr.y) * delta;
     float enter = 0.0;
-    for (int i = 0; i < 256; i++) {
+    for (int i = 0; i < (uMesh == 1 ? 0 : 256); i++) {
         if (enter > h.t) break;
         if (rd.y > 0.0 && ro.y + rd.y * enter > 110.0) break;
         float leave = min(next.x, next.y);
@@ -1658,7 +1689,8 @@ void meshMat(Hit h, vec3 p, inout Surf s) {
     float u = h.lp.x, v = h.lp.y, w = 1.0 - u - v;
     bool mover = h.mat == MESHMOVER;
     // model -> world for directions: an instance's rows, or a moving car's lane frame
-    vec4 r0 = vec4(laneToWorld(vec3(1.0, 0.0, 0.0), inst), 0.0), r1 = vec4(laneToWorld(vec3(0.0, 1.0, 0.0), inst), 0.0), r2 = vec4(laneToWorld(vec3(0.0, 0.0, 1.0), inst), 0.0);
+    float wa = mover ? h.lp.z : 0.0;  // a spinning wheel's turn (0 for the body)
+    vec4 r0 = vec4(laneToWorld(vec3(1.0, 0.0, 0.0), inst), 0.0), r1 = vec4(laneToWorld(vec3(0.0, cos(wa), sin(wa)), inst), 0.0), r2 = vec4(laneToWorld(vec3(0.0, -sin(wa), cos(wa)), inst), 0.0);
     if (!mover) {
         r0 = texelFetch(uInst, inst * 4);
         r1 = texelFetch(uInst, inst * 4 + 1);

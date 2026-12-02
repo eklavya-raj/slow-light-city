@@ -17,7 +17,9 @@ import math
 
 R, L = -math.pi / 2, math.pi / 2  # yaw that turns a model's front (+z) towards -x / +x
 FACADE = 8.0
-BLOCKS = [(-120.0, -8.0), (8.0, 152.0), (168.0, 560.0)]
+BLOCKS = [(-700.0, -8.0), (8.0, 152.0), (168.0, 1500.0)]
+Z0, Z1 = -700.0, 1500.0  # the meshed city's length along the avenue
+BACK = ['apart', 'nyc', 'hotel', 'block', 'office', 'sclater', 'apart', 'block', 'nyc', 'office', 'hotel', 'apart', 'block']  # under 33 m deep: fit a 30 m lot
 CROSS = [0.0, 160.0]
 PARK = (8.3, 33.0, 31.0, 70.0)  # x0, x1, z0, z1 (lawn)
 PARK_BACK = 34.0                # facade line of the building behind the park
@@ -26,12 +28,12 @@ VERGE = (5.4, 6.9, 176.0, 300.0)  # grass strip under the +x street trees (city.
 
 ROWS = {
     # (side, z start, direction, z limit): names, cycled
-    (1, -8.0, -1, -120.0): ['nyc', 'block', 'apart', 'loft', 'sclater', 'office'],
-    (-1, -8.0, -1, -120.0): ['apart', 'sclater', 'tower', 'nyc', 'block'],
+    (1, -8.0, -1, Z0): ['nyc', 'block', 'apart', 'loft', 'sclater', 'office'],
+    (-1, -8.0, -1, Z0): ['apart', 'sclater', 'tower', 'nyc', 'block'],
     (1, 72.0, 1, 152.0): ['apart', 'hotel', 'nyc', 'block'],
     (-1, 8.0, 1, 152.0): ['block', 'loft', 'nyc', 'apart', 'sclater', 'office', 'nyc'],
-    (1, 168.0, 1, 560.0): ['nyc', 'apart', 'tower', 'block', 'sclater', 'loft', 'office', 'nyc', 'block', 'hotel', 'apart', 'sclater', 'nyc', 'block', 'loft'],
-    (-1, 168.0, 1, 560.0): ['apart', 'nyc', 'block', 'hotel', 'sclater', 'loft', 'nyc', 'office', 'block', 'apart', 'tower', 'nyc', 'sclater', 'block'],
+    (1, 168.0, 1, Z1): ['nyc', 'apart', 'tower', 'block', 'sclater', 'loft', 'office', 'nyc', 'block', 'hotel', 'apart', 'sclater', 'nyc', 'block', 'loft'],
+    (-1, 168.0, 1, Z1): ['apart', 'nyc', 'block', 'hotel', 'sclater', 'loft', 'nyc', 'office', 'block', 'apart', 'tower', 'nyc', 'sclater', 'block'],
 }
 
 CLOCKS = [  # side, z, height; moved to the nearest wall that can hold it
@@ -54,6 +56,15 @@ def place(name, side, z_lo, d, x_line=FACADE):
         yaw = L
     face = side * (x_line + (front - pfront))  # where the main wall really is
     return (name, yaw, x, cz), (z_lo, z_lo + w, face, height)
+
+
+def footprint(inst, dims):
+    """world (x0, x1, z0, z1) of a placed building"""
+    n, yaw, x, cz = inst
+    d = dims[n]
+    if yaw == R:  # local x -> world +z, local z -> world -x
+        return (x - d['zmax'], x - d['zmin'], cz + d['xmin'], cz + d['xmax'])
+    return (x + d['zmin'], x + d['zmax'], cz - d['xmax'], cz - d['xmin'])
 
 
 def row(side, z0, direction, zlim, names, dims, out, walls):
@@ -90,6 +101,30 @@ def build(dims):
     out.append(inst)
     walls.append((1,) + wall)
 
+    # back rows on the parallel streets (roads every 40 m in x, see city.frag groundMat), facing the avenue,
+    # skipping anything that would overlap a deep building in front of them
+    rects = [footprint(i, dims) for i in out]
+    for side in (1, -1):
+        for k in range(10):
+            xl = 45.0 + 40.0 * k
+            names = BACK[k % 5:] + BACK[:k % 5]
+            for a, b in ((Z0, -8.0), (8.0, 152.0), (168.0, Z1)):
+                z, i = a, 0
+                while True:
+                    n = names[i % len(names)]
+                    w = dims[n]['xmax'] - dims[n]['xmin']
+                    if z + w > b:
+                        break
+                    cand, _ = place(n, side, z, dims[n], xl)
+                    r = footprint(cand, dims)
+                    if any(r[0] < q[1] - 0.3 and q[0] < r[1] - 0.3 and r[2] < q[3] - 0.3 and q[2] < r[3] - 0.3 for q in rects):
+                        z += 3.0
+                        continue
+                    out.append(cand)
+                    rects.append(r)
+                    z += w + 0.1
+                    i += 1
+
     # ---- clocks: a disc 0.12 m proud of the wall ----
     clocks = []
     for side, z, y in CLOCKS:
@@ -110,16 +145,16 @@ def build(dims):
         return all(abs(z - c) > pad for c in CROSS)
 
     P = []
-    for k in range(29):
-        z = -116.0 + 24.0 * k
+    for k in range(92):
+        z = -692.0 + 24.0 * k
         if clear(z, 10):
             P.append(('lamp', 0.0, 5.3, z))
         if clear(z + 12, 10) and not (8 < z + 12 < 32):  # nothing between PAVE (-7, 20) and the bus lane
             P.append(('lamp', 0.0, -5.3, z + 12))
-    for k in range(22):
+    for k in list(range(22)) + list(range(-19, 0)) + list(range(22, 51)):  # the original 22 first, then the longer avenue
         z = -110.0 + 32.0 * k
         if clear(z, 12) and not (-12 < z < 30) and not (24 < z < 72) and not (118 < z < 150):
-            P.append(('oak', 0.7 * k, 6.3, z))
+            P.append(('oak1', 0.7 * k, 6.3, z))  # one tree: the 'oak' group's two smaller trees would stand in the parking lane
     for x, z in ((14, 34), (24, 40), (16, 52), (27, 60), (13, 64)):
         P.append(('oak', x * 0.37, float(x), float(z)))
     P.append(('bench', R, 9.6, 45.0))
@@ -155,4 +190,18 @@ def build(dims):
                 continue
             P.append((n, yaw, x, z + ln / 2))
             z += ln + 1.0 + rnd() * 1.6
+    # the longer avenue: same rule, its own sequence, so the parked cars stay where they were
+    seed[0] = 11
+    for side, x, yaw in ((1, 3.65, 0.0), (-1, -3.65, math.pi)):
+        for z, zend in ((Z0, -130.0), (568.0, Z1 - 8)):
+            i = 1 if side > 0 else 4
+            while z < zend:
+                n = cars[i % len(cars)]
+                ln = dims[n]['zmax'] - dims[n]['zmin']
+                i += 1
+                if rnd() < 0.25:
+                    z += 7 + rnd() * 6
+                    continue
+                P.append((n, yaw, x, z + ln / 2))
+                z += ln + 1.0 + rnd() * 1.6
     return out + P, clocks

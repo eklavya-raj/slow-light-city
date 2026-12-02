@@ -133,6 +133,9 @@ static bool gMeshOn = false;
 static std::string gMeshDir;
 static std::vector<float> gClk;  // wall clocks: x, height, z, facing
 static std::vector<int> gMovModel, gMovRoot;  // moving traffic: model index (bus first), bvh root
+// their wheels: model, centre + radius, half width; per mover the first wheel and how many
+static std::vector<int> gWhModel, gWhRoot, gMovW0, gMovWn;
+static std::vector<float> gWhC, gWhW;
 
 static float asF(int i) {
     float f;
@@ -187,7 +190,25 @@ static void loadMesh() {
             memcpy(&nm, p, 4);
             p += 4;
             gMovModel.assign((const int*)p, (const int*)p + std::min(nm, 8));
-            printf("mesh: %d moving models\n", (int)gMovModel.size());
+            p += nm * 4;
+            for (int k = 0; k < nm && p + 4 <= f.data() + f.size(); k++) {
+                int nw = 0;
+                memcpy(&nw, p, 4);
+                p += 4;
+                gMovW0.push_back((int)gWhModel.size());
+                gMovWn.push_back(nw);
+                for (int w = 0; w < nw; w++) {
+                    int wm = 0;
+                    float c[5];
+                    memcpy(&wm, p, 4);
+                    memcpy(c, p + 4, 20);
+                    p += 24;
+                    gWhModel.push_back(wm);
+                    gWhC.insert(gWhC.end(), {c[0], c[1], c[2], c[3]});
+                    gWhW.push_back(c[4]);
+                }
+            }
+            printf("mesh: %d moving models, %d wheels\n", (int)gMovModel.size(), (int)gWhModel.size());
         }
     }
     printf("mesh: %d models, %d placed, %d triangles, %d materials\n", nModels, nInst, nTri, nMat);
@@ -248,6 +269,7 @@ static void loadMesh() {
         }
     }
     for (int mm : gMovModel) gMovRoot.push_back(root[mm]);
+    for (int wm : gWhModel) gWhRoot.push_back(root[wm]);
     // placed copies: world box from the model's root box, then a bvh over them
     std::vector<MBox> ib(nInst);
     std::vector<float> rows(nInst * 16);
@@ -327,6 +349,17 @@ static void bindMesh(GLuint prog) {
         glUniform1i(glGetUniformLocation(prog, nm), gMovRoot[k]);
     }
     if (!gClk.empty()) glUniform4fv(glGetUniformLocation(prog, "uClk"), (int)gClk.size() / 4, gClk.data());
+    for (size_t k = 0; k < gMovW0.size() && k < 8; k++) {
+        char nm[32];
+        sprintf(nm, "uMovW[%d]", (int)k);
+        glUniform2i(glGetUniformLocation(prog, nm), gMovW0[k], gMovWn[k]);
+    }
+    int nw = std::min((int)gWhRoot.size(), 32);
+    if (nw > 0) {
+        glUniform1iv(glGetUniformLocation(prog, "uWhRoot"), nw, gWhRoot.data());
+        glUniform4fv(glGetUniformLocation(prog, "uWhC"), nw, gWhC.data());
+        glUniform1fv(glGetUniformLocation(prog, "uWhW"), nw, gWhW.data());
+    }
     const char* names[8] = {"uBlas", "uTlas", "uTriPos", "uTriAtt", "uInst", "uMat", "uMeshAlb", "uMeshNrm"};
     for (int k = 0; k < 8; k++) {
         glActiveTexture(0x84C0 + 9 + k);
