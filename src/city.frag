@@ -53,6 +53,9 @@ uniform sampler2DArray uMeshAlb;
 uniform sampler2DArray uMeshNrm;
 uniform vec4 uClk[16];  // wall clocks on the street: wall x, height, z, facing (-1 faces -x)
 uniform int uNClk;
+uniform int uMovRoot[8];  // bvh roots of the moving models: bus first, then cars
+uniform int uNMov;
+uniform int uLegacy;  // bugs on purpose, for comparing: 1 light cars in the city frame (dark windows), 2 sun inside the sky samples (white dots)
 uniform float uAirmass;  // 0 = old look, no air between us and the sun
 uniform int uProf;  // profiling: 1 no mesh in bounce rays, 2 shadows, 4 reflections, 8 primary
 int gRayKind = 8;
@@ -93,6 +96,7 @@ const int MAST = 11;
 const int MOVER = 12;
 const int MESH = 13;
 const int CLOCK = 14;
+const int MESHMOVER = 15;  // a moving bus or car made of triangles (cell.x = lane frame code, cell.y = triangle)
 const float CLK_R = 0.8;  // station clock on the street (1.6 m across), metres
 
 // lanes  along z or x, offset, which way it drives
@@ -438,16 +442,12 @@ void leafTest(int first, int cnt, vec3 o, vec3 d, vec3 rd, int inst, vec4 r0, ve
 }
 
 // one model: nodes hold both children's boxes, leaves get tested straight from the parent
-void blasTrace(int inst, vec3 ro, vec3 rd, inout Hit h, inout bool found) {
-    vec4 r0 = texelFetch(uInst, inst * 4), r1 = texelFetch(uInst, inst * 4 + 1);
-    vec4 r2 = texelFetch(uInst, inst * 4 + 2), r3 = texelFetch(uInst, inst * 4 + 3);
-    vec3 o = vec3(dot(r0.xyz, ro) + r0.w, dot(r1.xyz, ro) + r1.w, dot(r2.xyz, ro) + r2.w);
-    vec3 d = vec3(dot(r0.xyz, rd), dot(r1.xyz, rd), dot(r2.xyz, rd));
+// walk one model's bvh with a ray already in the model's frame (o, d); rd is what normals face against
+void blasWalk(int node, vec3 o, vec3 d, vec3 rd, int inst, vec4 r0, vec4 r1, vec4 r2, inout Hit h, inout bool found) {
     vec3 inv = 1.0 / mix(d, vec3(1e-9), lessThan(abs(d), vec3(1e-9)));
     int stk[32];
     float std[32];
     int sp = 0;
-    int node = floatBitsToInt(r3.x);
     for (int guard = 0; guard < 4096; guard++) {
         vec4 l0 = texelFetch(uBlas, node * 4), h0 = texelFetch(uBlas, node * 4 + 1);
         vec4 l1 = texelFetch(uBlas, node * 4 + 2), h1 = texelFetch(uBlas, node * 4 + 3);
@@ -493,6 +493,14 @@ void blasTrace(int inst, vec3 ro, vec3 rd, inout Hit h, inout bool found) {
         }
         if (!got) return;
     }
+}
+
+void blasTrace(int inst, vec3 ro, vec3 rd, inout Hit h, inout bool found) {
+    vec4 r0 = texelFetch(uInst, inst * 4), r1 = texelFetch(uInst, inst * 4 + 1);
+    vec4 r2 = texelFetch(uInst, inst * 4 + 2), r3 = texelFetch(uInst, inst * 4 + 3);
+    vec3 o = vec3(dot(r0.xyz, ro) + r0.w, dot(r1.xyz, ro) + r1.w, dot(r2.xyz, ro) + r2.w);
+    vec3 d = vec3(dot(r0.xyz, rd), dot(r1.xyz, rd), dot(r2.xyz, rd));
+    blasWalk(floatBitsToInt(r3.x), o, d, rd, inst, r0, r1, r2, h, found);
 }
 
 void meshTrace(vec3 ro, vec3 rd, inout Hit h) {
@@ -749,6 +757,101 @@ void testMovers(vec3 ro, vec3 rd, float t0, inout Hit h) {
     }
 }
 
+// moving traffic made of the real models. same as testMovers: pretend the car is parked and tilt the ray
+// (light delay adds the car's speed over c to the ray, contraction squashes it by gamma), then an
+// ordinary hit test, here against the model's triangles instead of the formula car
+vec3 laneToWorld(vec3 v, int code) {
+    if ((code & 2) != 0) v.xz = -v.xz;
+    return (code & 1) != 0 ? v : v.zyx;
+}
+
+void meshMovers(vec3 ro, vec3 rd, float t0, inout Hit h) {
+    if (uTraffic == 0 || uNMov == 0) return;
+    bool delay = (fx & 8) != 0;
+    float bu = clamp(uCarBeta, 0.0, 0.995);
+    float gu = (fx & 16) != 0 ? 1.0 / sqrt(1.0 - bu * bu) : 1.0;
+    float v = bu * uC;
+    vec4 e0 = vec4(1.0, 0.0, 0.0, 0.0), e1 = vec4(0.0, 1.0, 0.0, 0.0), e2 = vec4(0.0, 0.0, 1.0, 0.0);
+    for (int L = 0; L < LANES; L++) {
+        vec3 ln = LANE[L];
+        bool alongZ = ln.x > 0.5;
+        float sg = ln.z;
+        float phase = alongZ ? 0.0 : GAP * 0.5;
+        vec3 o = alongZ ? vec3(ro.x - ln.y, ro.y, ro.z) : vec3(ro.z - ln.y, ro.y, ro.x);
+        vec3 dv = alongZ ? rd : rd.zyx;
+        o.z -= sg * v * t0 + phase;
+        if (delay) dv.z += sg * bu;
+        float s0 = 0.0;
+        float s1 = h.t;
+        if (abs(dv.x) < 1e-7) {
+            if (abs(o.x) > 1.4) continue;
+        } else {
+            float a = (-1.4 - o.x) / dv.x;
+            float b = (1.4 - o.x) / dv.x;
+            s0 = max(s0, min(a, b));
+            s1 = min(s1, max(a, b));
+        }
+        if (abs(dv.y) < 1e-7) {
+            if (o.y < 0.0 || o.y > 3.3) continue;
+        } else {
+            float a = -o.y / dv.y;
+            float b = (3.3 - o.y) / dv.y;
+            s0 = max(s0, min(a, b));
+            s1 = min(s1, max(a, b));
+        }
+        if (s0 >= s1) continue;
+        float a0 = o.z + dv.z * s0;
+        float a1 = o.z + dv.z * s1;
+        int k0 = int(ceil((min(a0, a1) - 13.0) / GAP));
+        int k1 = int(floor((max(a0, a1) + 13.0) / GAP));
+        int stepk = dv.z >= 0.0 ? 1 : -1;
+        int kStart = stepk > 0 ? k0 : k1;
+        int count = min(k1 - k0 + 1, 8);
+        int code = (alongZ ? 1 : 0) + (sg < 0.0 ? 2 : 0);
+        for (int j = 0; j < count; j++) {
+            int k = kStart + stepk * j;
+            ivec2 id = ivec2(L, k);
+            if (hash2(id, 300u) < 0.3) continue;
+            bool bus = hash2(id, 301u) < 0.22;
+            float centre = float(k) * GAP + (hash2(id, 302u) - 0.5) * 12.0;
+            vec3 lo = vec3(o.x, o.y, (o.z - centre) * gu);
+            vec3 ld = vec3(dv.x, dv.y, dv.z * gu);
+            if (sg < 0.0) {
+                lo.xz = -lo.xz;
+                ld.xz = -ld.xz;
+            }
+            int model = bus ? 0 : 1 + min(int(hash2(id, 304u) * float(uNMov - 1)), uNMov - 2);
+            // the model's box first (bus 12 m, cars under 7 m), only then its triangles
+            vec3 hb = bus ? vec3(1.4, 3.3, 6.1) : vec3(1.35, 3.0, 3.5);
+            vec3 linv = 1.0 / mix(ld, vec3(1e-9), lessThan(abs(ld), vec3(1e-9)));
+            if (slab(vec3(-hb.x, 0.0, -hb.z), hb, lo, linv, h.t) > 1e29) continue;
+            Hit t = h;
+            bool found = false;
+            blasWalk(uMovRoot[model], lo, ld, ld, -1, e0, e1, e2, t, found);
+            if (!found) continue;
+            int tri = t.cell.y;
+            // geometric normal: back from the car's frame, squashed by the contraction
+            vec3 nn = t.n;
+            if (sg < 0.0) nn.xz = -nn.xz;
+            nn.z *= gu;
+            nn = normalize(alongZ ? nn : nn.zyx);
+            // smooth rest-frame normal for lighting the car in its own frame
+            vec3 vn = texelFetch(uTriAtt, tri * 4).xyz * (1.0 - t.lp.x - t.lp.y) + texelFetch(uTriAtt, tri * 4 + 1).xyz * t.lp.x + texelFetch(uTriAtt, tri * 4 + 2).xyz * t.lp.y;
+            vn = dot(vn, vn) > 1e-12 ? normalize(laneToWorld(vn, code)) : laneToWorld(t.n, code);
+            if (dot(vn, laneToWorld(t.n, code)) < 0.0) vn = -vn;
+            h = t;
+            h.mat = MESHMOVER;
+            h.n = nn;
+            h.nr = vn;
+            h.cell = ivec2(code, tri);
+            h.lp = vec3(t.lp.xy, 0.0);
+            h.mv = (alongZ ? vec3(0.0, 0.0, sg) : vec3(sg, 0.0, 0.0)) * bu;
+            if (gAny) return;
+            break;
+        }
+    }
+}
+
 void testCars(ivec2 c, vec2 o, vec3 ro, vec3 rd, inout Hit h) {
     float t;
     vec3 n;
@@ -878,7 +981,10 @@ Hit trace(vec3 ro, vec3 rd, float tmax, float t0) {
             c.y += st.y;
         }
     }
-    testMovers(ro, rd, t0, h);
+    if (uMesh == 0) testMovers(ro, rd, t0, h);
+#ifndef NOMESH
+    if (uMesh == 1 && (uProf & gRayKind) == 0) meshMovers(ro, rd, t0, h);
+#endif
     return h;
 }
 
@@ -1014,6 +1120,7 @@ void skyGeom(vec3 dir, out float a, out float b) {
     float cs = max(dot(dir, uSun), 0.0);
     a = mix(0.30, 0.15, sqrt(up));
     b = 0.12 * (1.0 - up) * (1.0 - up) + 1.5 * pow(cs, 48.0);
+    if ((uLegacy & 2) != 0 && cs > 0.99996) b += 1.0 / SUNK;  // the first try: a sky sample could land on the sun
 }
 
 // where a light looks from a moving frame
@@ -1549,7 +1656,14 @@ int autoClass(vec3 c, float kind) {
 void meshMat(Hit h, vec3 p, inout Surf s) {
     int inst = h.cell.x, tri = h.cell.y, m = h.id;
     float u = h.lp.x, v = h.lp.y, w = 1.0 - u - v;
-    vec4 r0 = texelFetch(uInst, inst * 4), r1 = texelFetch(uInst, inst * 4 + 1), r2 = texelFetch(uInst, inst * 4 + 2);
+    bool mover = h.mat == MESHMOVER;
+    // model -> world for directions: an instance's rows, or a moving car's lane frame
+    vec4 r0 = vec4(laneToWorld(vec3(1.0, 0.0, 0.0), inst), 0.0), r1 = vec4(laneToWorld(vec3(0.0, 1.0, 0.0), inst), 0.0), r2 = vec4(laneToWorld(vec3(0.0, 0.0, 1.0), inst), 0.0);
+    if (!mover) {
+        r0 = texelFetch(uInst, inst * 4);
+        r1 = texelFetch(uInst, inst * 4 + 1);
+        r2 = texelFetch(uInst, inst * 4 + 2);  // world -> model rows: n.x*r0 + n.y*r1 + n.z*r2 turns n back to world
+    }
     vec4 a0 = texelFetch(uTriAtt, tri * 4), a1 = texelFetch(uTriAtt, tri * 4 + 1);
     vec4 a2 = texelFetch(uTriAtt, tri * 4 + 2), a3 = texelFetch(uTriAtt, tri * 4 + 3);
     vec3 e1 = texelFetch(uTriPos, tri * 3 + 1).xyz, e2 = texelFetch(uTriPos, tri * 3 + 2).xyz;
@@ -1601,8 +1715,9 @@ void meshMat(Hit h, vec3 p, inout Surf s) {
 
 void materialOf(Hit h, vec3 p, inout Surf s) {
     vec3 n = h.n;
-    if (h.mat == MESH) {
+    if (h.mat == MESH || h.mat == MESHMOVER) {
         meshMat(h, p, s);
+        s.mv = h.mv;
         return;
     }
     if (h.mat == CLOCK) {
@@ -1789,7 +1904,7 @@ Surf shade(vec3 ro, vec3 rd) {
     vec3 nl = n;
     vec3 sunDir = uSun;
     float bm = length(h.mv);
-    s.rel = h.mat == MOVER && (fx & 2) != 0 && bm > 1e-5;
+    s.rel = (h.mat == MOVER || h.mat == MESHMOVER) && (fx & 2) != 0 && bm > 1e-5 && (uLegacy & 1) == 0;
     if (s.rel) {
         float gm = 1.0 / sqrt(1.0 - bm * bm);
         nl = h.nr;
@@ -2252,18 +2367,55 @@ vec3 passRay() {
 }
 #endif
 
+#if defined(MESHP) || defined(MESHS) || defined(MESHB)
+// one tracer per program (two inlined bvh walks make the program big and slow): the parked city's
+// triangles, or with MOVERS the moving traffic, run as separate passes over the same records
+void meshAny(vec3 o, vec3 d, float t0, inout Hit h) {
+#ifdef MOVERS
+    meshMovers(o, d, t0, h);
+#else
+    meshTrace(o, d, h);
+#endif
+}
+
+Hit storedP3(Hit h, vec4 p3) {
+    if (p3.w != 0.0) h.mv = (abs(p3.w) > 1.5 ? vec3(0.0, 0.0, sign(p3.w)) : vec3(sign(p3.w), 0.0, 0.0)) * clamp(uCarBeta, 0.0, 0.995);
+    h.nr = h.mat == MESHMOVER ? p3.xyz : h.n;
+    return h;
+}
+
+float velCode(Hit h) {
+    if (length(h.mv) < 1e-5) return 0.0;
+    return abs(h.mv.z) > abs(h.mv.x) ? 2.0 * sign(h.mv.z) : sign(h.mv.x);
+}
+#endif
+
 #if defined(MESHP)
 void main() {
     vec3 rd = passRay();
+#ifdef MOVERS
+    Hit h = storedP3(getHit(L_HM), rec(L_P + 3));
+    float t0 = h.t;
+    meshAny(gCamPos, rd, gTime, h);
+    if (h.t < t0) {
+        putHit(L_HM, h, 0.0);
+        put(L_P + 3, vec4(h.nr, velCode(h)));
+    }
+#else
     Hit h = skyHit(6000.0);
-    meshTrace(gCamPos, rd, h);
+    meshAny(gCamPos, rd, gTime, h);
     putHit(L_HM, h, 0.0);
+    put(L_P + 3, vec4(h.n, 0.0));
+#endif
 }
 #elif defined(PROCA)
 void main() {
     vec3 rd = passRay();
     vec3 ro = gCamPos;
     Hit hm = getHit(L_HM);
+    vec4 hm3 = rec(L_P + 3);
+    if (hm3.w != 0.0) hm.mv = (abs(hm3.w) > 1.5 ? vec3(0.0, 0.0, sign(hm3.w)) : vec3(sign(hm3.w), 0.0, 0.0)) * clamp(uCarBeta, 0.0, 0.995);
+    hm.nr = hm.mat == MESHMOVER ? hm3.xyz : hm.n;
     gRayKind = 8;
     Hit h = trace(ro, rd, hm.mat == SKY ? 6000.0 : hm.t, gTime);
     if (h.mat == SKY && hm.mat != SKY) h = hm;
@@ -2292,8 +2444,12 @@ void main() {
         F.y = 1.0;
     }
     // mirror ray for glass and paint (moving cars reflect in their own frame, the ground is matte)
-    bool mirror = h.mat != GROUND && !(h.mat == MOVER && (fx & 2) != 0 && mvc != 0.0);
+    bool mirror = h.mat != GROUND && !((h.mat == MOVER || h.mat == MESHMOVER) && (fx & 2) != 0 && mvc != 0.0);
     vec3 nrm = ng;
+    if (mirror && h.mat == MESHMOVER) {
+        vec4 c1 = texelFetch(uMat, h.id * 3 + 1), c2 = texelFetch(uMat, h.id * 3 + 2);
+        mirror = c2.x >= 0.14 || c2.y > 0.5 || c1.z > 1.5;
+    }
     if (mirror && h.mat == MESH) {
         vec4 c1 = texelFetch(uMat, h.id * 3 + 1), c2 = texelFetch(uMat, h.id * 3 + 2);
         mirror = c2.x >= 0.14 || c2.y > 0.5 || c1.z > 1.5;
@@ -2316,6 +2472,7 @@ void main() {
     put(L_F, F);
 }
 #elif defined(MESHS)
+// sun shadow, bounce and mirror rays: keep the closer hit
 void main() {
     vec3 rd = passRay();
     vec4 F = rec(L_F);
@@ -2323,27 +2480,25 @@ void main() {
     if (h.mat == SKY) return;
     vec3 p = gCamPos + rd * h.t;
     vec3 o = p + h.n * 0.05;
-    if (F.x > 0.5) {
-        Hit t = skyHit(900.0);
-        gAny = true;
-        meshTrace(o, sunRay(), t);
+    float tp = gTime - ((fx & 8) != 0 ? h.t / uC : 0.0);
+    for (int k = 0; k < 3; k++) {
+        float on = k == 0 ? F.x : (k == 1 ? F.y : F.z);
+        if (on < 0.5) continue;
+        int l = k == 1 ? L_B : L_R;
+        vec3 d = k == 0 ? sunRay() : rec(k == 1 ? L_BD : L_RD).xyz;
+        Hit t = k == 0 ? skyHit(900.0) : getHit(l);
+        float t0 = t.t;
+        gAny = k == 0;
+        meshAny(o, d, tp, t);
         gAny = false;
-        if (t.mat != SKY) F.x = 0.0;
-    }
-    if (F.y > 0.5) {
-        Hit t = skyHit(rec(L_B).x);
-        meshTrace(o, rec(L_BD).xyz, t);
-        if (t.mat == MESH) putHit(L_B, t, 0.0);
-    }
-    if (F.z > 0.5) {
-        Hit t = skyHit(rec(L_R).x);
-        meshTrace(o, rec(L_RD).xyz, t);
-        if (t.mat == MESH) putHit(L_R, t, 0.0);
+        if (t.t >= t0) continue;
+        if (k == 0) F.x = 0.0;
+        else putHit(l, t, 0.0);
     }
     put(L_F, F);
 }
 #elif defined(PROCB) || defined(MESHB)
-// sun shadows of the bounce and mirror hits; city pass first, mesh pass only where the city let light through
+// sun shadows of the bounce and mirror hits; city pass first, mesh passes only where light still gets through
 void main() {
     vec3 rd = passRay();
     vec4 F = rec(L_F);
@@ -2367,7 +2522,7 @@ void main() {
         if (b2.w < 0.5) continue;
         Hit t = skyHit(600.0);
         gAny = true;
-        meshTrace(bp, uSun, t);
+        meshAny(bp, uSun, tp, t);
         gAny = false;
         if (t.mat != SKY) b2.w = 0.0;
 #endif

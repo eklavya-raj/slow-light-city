@@ -132,6 +132,7 @@ static GLuint gMeshBuf[6];
 static bool gMeshOn = false;
 static std::string gMeshDir;
 static std::vector<float> gClk;  // wall clocks: x, height, z, facing
+static std::vector<int> gMovModel, gMovRoot;  // moving traffic: model index (bus first), bvh root
 
 static float asF(int i) {
     float f;
@@ -180,6 +181,14 @@ static void loadMesh() {
         nc = std::min(nc, 16);
         gClk.assign((const float*)p, (const float*)p + nc * 4);
         printf("mesh: %d wall clocks\n", nc);
+        p += nc * 4 * 4;
+        if (p + 4 <= f.data() + f.size()) {
+            int nm = 0;
+            memcpy(&nm, p, 4);
+            p += 4;
+            gMovModel.assign((const int*)p, (const int*)p + std::min(nm, 8));
+            printf("mesh: %d moving models\n", (int)gMovModel.size());
+        }
     }
     printf("mesh: %d models, %d placed, %d triangles, %d materials\n", nModels, nInst, nTri, nMat);
     double t0 = (double)GetTickCount64();
@@ -238,6 +247,7 @@ static void loadMesh() {
             tatt.insert(tatt.end(), {n[0], n[1], n[2], uv[0], n[3], n[4], n[5], uv[1], n[6], n[7], n[8], uv[2], uv[3], uv[4], uv[5], 0.0f});
         }
     }
+    for (int mm : gMovModel) gMovRoot.push_back(root[mm]);
     // placed copies: world box from the model's root box, then a bvh over them
     std::vector<MBox> ib(nInst);
     std::vector<float> rows(nInst * 16);
@@ -310,6 +320,12 @@ static void bindMesh(GLuint prog) {
     if (!gMeshOn) return;
     if (!gMeshTex[0]) loadMesh();
     glUniform1i(glGetUniformLocation(prog, "uNClk"), (int)gClk.size() / 4);
+    glUniform1i(glGetUniformLocation(prog, "uNMov"), (int)gMovRoot.size());
+    for (size_t k = 0; k < gMovRoot.size(); k++) {
+        char nm[32];
+        sprintf(nm, "uMovRoot[%d]", (int)k);
+        glUniform1i(glGetUniformLocation(prog, nm), gMovRoot[k]);
+    }
     if (!gClk.empty()) glUniform4fv(glGetUniformLocation(prog, "uClk"), (int)gClk.size() / 4, gClk.data());
     const char* names[8] = {"uBlas", "uTlas", "uTriPos", "uTriAtt", "uInst", "uMat", "uMeshAlb", "uMeshNrm"};
     for (int k = 0; k < 8; k++) {

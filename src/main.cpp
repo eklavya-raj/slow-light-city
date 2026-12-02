@@ -1,6 +1,5 @@
 // todo
 // cars at different speeds, needs traffic lights first
-// cars look like boxes up close
 
 #define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
@@ -55,6 +54,9 @@ typedef char GLchar;
     X(void, glUniform3f, GLint, GLfloat, GLfloat, GLfloat) \
     X(void, glUniform1i, GLint, GLint) \
     X(void, glUniform4fv, GLint, GLsizei, const GLfloat*) \
+    X(void, glUniform2i, GLint, GLint, GLint) \
+    X(void, glUniform1iv, GLint, GLsizei, const GLint*) \
+    X(void, glUniform1fv, GLint, GLsizei, const GLfloat*) \
     X(void, glGenVertexArrays, GLsizei, GLuint*) \
     X(void, glBindVertexArray, GLuint) \
     X(void, glGenFramebuffers, GLsizei, GLuint*) \
@@ -69,7 +71,10 @@ typedef char GLchar;
     X(void, glGenBuffers, GLsizei, GLuint*) \
     X(void, glBindBuffer, GLenum, GLuint) \
     X(void, glBufferData, GLenum, ptrdiff_t, const void*, GLenum) \
-    X(void, glTexBuffer, GLenum, GLenum, GLuint)
+    X(void, glTexBuffer, GLenum, GLenum, GLuint) \
+    X(void, glBindImageTexture, GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum) \
+    X(void, glMemoryBarrier, GLbitfield) \
+    X(void, glFramebufferParameteri, GLenum, GLenum, GLint)
 
 #define X(ret, name, ...) typedef ret(APIENTRY* name##_t)(__VA_ARGS__); static name##_t name;
 GL_LIST(X)
@@ -195,6 +200,7 @@ struct Sim {
     // sun direction; set with --sun, which also turns on the air between us and the sun
     float sunAz = -2.27f, sunEl = 0.894f;
     bool atmo = false;
+    int legacy = 0;  // bug switches for comparing, see uLegacy in city.frag
 };
 
 static void basis(const Sim& s, V3& f, V3& r, V3& u) {
@@ -245,8 +251,12 @@ static GLuint compile(GLenum type, const std::string& src) {
 }
 
 static GLuint buildProgramSrc(const std::string& src);
+static std::string gFragSrc;  // the city shader's source, the split-frame passes are built from it
+static GLuint gPass[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
 static GLuint buildProgram(const std::string& fragPath) {
     std::string src = readFile(fragPath);
+    gFragSrc = src;
+    for (GLuint& q : gPass) q = 0;  // rebuilt on next use
     if (src.empty()) {
         printf("cannot read %s\n", fragPath.c_str());
         return 0;
@@ -364,7 +374,7 @@ static void loadSpectra() {
 
 #include "mesh.h"
 
-static void drawPass(GLuint prog, const Sim& s, int w, int h, bool raw, int denoise) {
+static void setUniforms(GLuint prog, const Sim& s, int w, int h, bool raw, int denoise) {
     V3 f, r, u;
     basis(s, f, r, u);
     V3 b = betaOf(s);
@@ -416,8 +426,170 @@ static void drawPass(GLuint prog, const Sim& s, int w, int h, bool raw, int deno
     float elDeg = std::max(asinf(std::max(sun.y, -0.05f)) * 57.29578f, -0.9f);
     float airmass = 1.0f / (sinf(elDeg / 57.29578f) + 0.50572f * powf(elDeg + 6.07995f, -1.6364f));
     glUniform1f(glGetUniformLocation(prog, "uAirmass"), s.atmo ? airmass : 0.0f);
+    glUniform1i(glGetUniformLocation(prog, "uLegacy"), s.legacy);
     glUniform1i(glGetUniformLocation(prog, "uProf"), getenv("LS_PROF") ? atoi(getenv("LS_PROF")) : 0);
     bindMesh(prog);
+}
+
+// split frame for the test street. the full shader is so big the gpu runs few pixels at once and
+// ray tracing in it crawls (40x slower than the same rays in a small shader). so per sample:
+//   A: small shader traces camera ray, sun shadow, bounce ray + its shadow, stores the hits (8 targets)
+//   B: small shader traces the mirror ray + its shadow (4 targets)
+//   S: the full shader shades from the stored hits, no tracing; samples add up with blending
+// then a tiny pass divides by the sample count into the denoise targets.
+static const char* kResolveFrag = R"GLSL(#version 330
+uniform sampler2D a0;
+uniform sampler2D a1;
+uniform sampler2D a2;
+uniform sampler2D a3;
+uniform float uInvN;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec4 x0 = texelFetch(a0, p, 0), x1 = texelFetch(a1, p, 0), x2 = texelFetch(a2, p, 0), x3 = texelFetch(a3, p, 0);
+    o0 = vec4(x0.rgb * uInvN, x0.a);
+    o1 = vec4(x1.rgb * uInvN, x1.a);
+    o2 = vec4(x2.rgb * uInvN, x2.a);
+    o3 = vec4(x3.rgb * uInvN, x3.a);
+}
+)GLSL";
+static GLuint gProgRes = 0;
+static GLuint gRecArr = 0, gAccTex[4], gFboE = 0, gFboS = 0;
+static int gRecW = 0, gRecH = 0;
+
+static GLuint passProgram(const char* def, bool noMesh, bool movers = false) {
+    std::string src = gFragSrc;
+    size_t v = src.find("#version 330");
+    if (v != std::string::npos) src.replace(v, 12, "#version 460");
+    std::string defs = std::string("#define PASSES\n#define ") + def + "\n" + (noMesh ? "#define NOMESH\n" : "") + (movers ? "#define MOVERS\n" : "");
+    src.insert(src.find('\n') + 1, defs);
+    GLuint p = buildProgramSrc(src);
+    if (!p) {
+        printf("pass %s failed to build\n", def);
+        exit(1);
+    }
+    return p;
+}
+
+static void bindTex(GLuint prog, const char* name, int unit, GLuint tex) {
+    glActiveTexture(0x84C0 + unit);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform1i(glGetUniformLocation(prog, name), unit);
+}
+
+static void meshFrame(const Sim& s, int w, int h) {
+    GLint prev = 0;
+    glGetIntegerv(0x8CA6, &prev);
+    // 0 MESHP, 1 MESHP movers, 2 PROCA, 3 MESHS, 4 MESHS movers, 5 PROCB, 6 MESHB, 7 MESHB movers, 8 SHADEPASS
+    if (!gPass[0]) {
+        gPass[0] = passProgram("MESHP", false);
+        gPass[1] = passProgram("MESHP", false, true);
+        gPass[2] = passProgram("PROCA", true);
+        gPass[3] = passProgram("MESHS", false);
+        gPass[4] = passProgram("MESHS", false, true);
+        gPass[5] = passProgram("PROCB", true);
+        gPass[6] = passProgram("MESHB", false);
+        gPass[7] = passProgram("MESHB", false, true);
+        gPass[8] = passProgram("SHADEPASS", false);
+    }
+    if (!gProgRes) gProgRes = buildProgramSrc(kResolveFrag);
+    if (gRecW != w || gRecH != h) {
+        if (gRecArr) {
+            glDeleteTextures(1, &gRecArr);
+            glDeleteTextures(4, gAccTex);
+            glDeleteFramebuffers(1, &gFboE);
+            glDeleteFramebuffers(1, &gFboS);
+        }
+        // hit records: 16 rgba32f layers per pixel
+        glGenTextures(1, &gRecArr);
+        glBindTexture(0x8C1A, gRecArr);
+        glTexImage3D(0x8C1A, 0, 0x8814, w, h, 16, 0, GL_RGBA, GL_FLOAT, nullptr);
+        glTexParameteri(0x8C1A, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(0x8C1A, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glBindTexture(0x8C1A, 0);
+        // the record passes only write images: a framebuffer with no attachments, just a size
+        glGenFramebuffers(1, &gFboE);
+        glBindFramebuffer(GL_FRAMEBUFFER, gFboE);
+        glFramebufferParameteri(GL_FRAMEBUFFER, 0x9310, w);
+        glFramebufferParameteri(GL_FRAMEBUFFER, 0x9311, h);
+        // sums of the shaded samples
+        glGenTextures(4, gAccTex);
+        glGenFramebuffers(1, &gFboS);
+        glBindFramebuffer(GL_FRAMEBUFFER, gFboS);
+        for (int i = 0; i < 4; i++) {
+            glBindTexture(GL_TEXTURE_2D, gAccTex[i]);
+            glTexImage2D(GL_TEXTURE_2D, 0, 0x8814, w, h, 0, GL_RGBA, GL_FLOAT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, gAccTex[i], 0);
+        }
+        GLenum bufs[4] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1, GL_COLOR_ATTACHMENT0 + 2, GL_COLOR_ATTACHMENT0 + 3};
+        glDrawBuffers(4, bufs);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            printf("split-frame targets incomplete\n");
+            exit(1);
+        }
+        gRecW = w;
+        gRecH = h;
+    }
+    int n = std::max(s.spp, 1);
+    bool timing = getenv("LS_PASSTIME") != nullptr;
+    double tp[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    LARGE_INTEGER qf, qa, qb;
+    QueryPerformanceFrequency(&qf);
+    if (timing) {
+        glFinish();
+        QueryPerformanceCounter(&qa);
+    }
+    for (int i = 0; i < n; i++) {
+        for (int k = 0; k < 9; k++) {
+            if ((k == 1 || k == 4 || k == 7) && !s.traffic) continue;  // no moving traffic, no mover passes
+            GLuint prog = gPass[k];
+            glBindFramebuffer(GL_FRAMEBUFFER, k == 8 ? gFboS : gFboE);
+            if (k == 8 && i == 0) {
+                glClearColor(0, 0, 0, 0);
+                glClear(GL_COLOR_BUFFER_BIT);
+            }
+            setUniforms(prog, s, w, h, false, 1);
+            glUniform1i(glGetUniformLocation(prog, "uSampleIdx"), i);
+            glBindImageTexture(0, gRecArr, 0, GL_TRUE, 0, 0x88BA, 0x8814);  // read-write, rgba32f
+            glUniform1i(glGetUniformLocation(prog, "uRec"), 0);
+            if (k == 8) {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_ONE, GL_ONE);
+            }
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            if (k == 8) glDisable(GL_BLEND);
+            glMemoryBarrier(0x20);  // image access: the next pass reads what this one wrote
+            if (timing) {
+                glFinish();
+                QueryPerformanceCounter(&qb);
+                tp[k] += (qb.QuadPart - qa.QuadPart) * 1000.0 / qf.QuadPart;
+                qa = qb;
+            }
+        }
+        glFlush();
+    }
+    if (timing) printf("passes %dx%d: mesh cam %.0f + movers %.0f, city %.0f, mesh rays %.0f + movers %.0f, city shadows %.0f, mesh shadows %.0f + movers %.0f, shade %.0f ms\n", w, h, tp[0], tp[1], tp[2], tp[3], tp[4], tp[5], tp[6], tp[7], tp[8]);
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
+    glUseProgram(gProgRes);
+    const char* an[4] = {"a0", "a1", "a2", "a3"};
+    for (int k = 0; k < 4; k++) bindTex(gProgRes, an[k], 17 + k, gAccTex[k]);
+    glUniform1f(glGetUniformLocation(gProgRes, "uInvN"), 1.0f / n);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glActiveTexture(0x84C0);
+}
+
+static void drawPass(GLuint prog, const Sim& s, int w, int h, bool raw, int denoise) {
+    if (gMeshOn && !raw && denoise == 1 && !getenv("LS_ONEPASS")) {
+        glViewport(0, 0, w, h);
+        meshFrame(s, w, h);
+        return;
+    }
+    setUniforms(prog, s, w, h, raw, denoise);
     if (!gMeshOn) {
         glDrawArrays(GL_TRIANGLES, 0, 3);
         return;
@@ -456,9 +628,17 @@ void main() {
     float z0 = c0.a;
     // lens glare: a little of the light spreads wide, like a real camera (mip chain of the direct light)
     vec2 uv = (vec2(p) + 0.5) / vec2(sz);
-    vec3 glow = 0.5 * textureLod(tDir, uv, 3.0).rgb + 0.3 * textureLod(tDir, uv, 5.0).rgb + 0.2 * textureLod(tDir, uv, 7.0).rgb;
+    // halo from the finer mips only, sampled in a ring: coarse mips (30x17 and below) drew blocks with an offset copy
+    vec3 g4 = vec3(0.0);
+    vec2 px1 = 1.0 / vec2(sz);
+    for (int k = 0; k < 12; k++) {
+        float a = 0.5235988 * float(k);
+        g4 += textureLod(tDir, uv + vec2(cos(a), sin(a)) * px1 * 28.0, 4.0).rgb;
+    }
+    vec3 glow = 0.6 * textureLod(tDir, uv, 3.0).rgb + 0.4 * g4 / 12.0;
     // only light brighter than paper-white blooms, so shade stays deep
     vec3 extra = 0.06 * max(glow - 2.0, 0.0);
+    extra = extra / (1.0 + extra / 0.3);  // soft cap: a thousand-times-brighter middle at 0.99c must not flood the whole frame
     if (z0 <= 0.0) col += agx(d0.rgb + i0.rgb + extra) - agx(d0.rgb);
     if (z0 > 0.0) {
         vec3 n0 = vec3(d0.a, i0.a, a0.a);
@@ -1266,6 +1446,7 @@ int main(int argc, char** argv) {
     gSpecDir = dir + "\\spectra\\";
     gTexDir = dir + "\\textures\\";
     gMeshDir = dir + "\\assets\\street\\";
+    if (getenv("LS_MESHDIR")) gMeshDir = std::string(getenv("LS_MESHDIR")) + "\\";  // another bake (e.g. the collision shell one below)
     std::string shotPath, pathFile, videoOut, framesOut;
     int hudArg = -1;
     int shotW = 1920, shotH = 1080;
@@ -1289,6 +1470,7 @@ int main(int argc, char** argv) {
         else if (a == "--fov") { s.fov = num(1); i++; }
         else if (a == "--fixed") s.autoExp = false;
         else if (a == "--mesh") gMeshOn = true;
+        else if (a == "--legacy") { s.legacy = (int)num(1); i++; }
         else if (a == "--sun") { s.sunAz = num(1) * 3.14159265f / 180.0f; s.sunEl = num(2) * 3.14159265f / 180.0f; s.atmo = true; i += 2; }
         else if (a == "--bench") { bench = (int)num(1); i++; }
         else if (a == "--spp") { shotSpp = (int)num(1); i++; }
@@ -1344,7 +1526,7 @@ int main(int argc, char** argv) {
     HGLRC glrc = wglCreateContext(dc);
     wglMakeCurrent(dc, glrc);
     if (!loadGl()) return 1;
-    printf("%s\n", (const char*)glGetString(GL_RENDERER));
+    printf("%s, gl %s\n", (const char*)glGetString(GL_RENDERER), (const char*)glGetString(GL_VERSION));
 
     GLuint vao = 0;
     glGenVertexArrays(1, &vao);
